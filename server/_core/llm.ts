@@ -417,11 +417,11 @@ function getProviderCandidates(requestedModel?: string, _isStructuredJson = fals
     const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama"))
       ? [requestedModel]
       : [
+          // Only models your Groq keys can actually use (verified via GET /models).
+          // llama-3.3-70b-versatile and llama-3.1-8b-instant return 404 on these keys, so they were removed.
           "openai/gpt-oss-20b",
           "qwen/qwen3.8-27b",
           "openai/gpt-oss-120b",
-          "llama-3.3-70b-versatile",
-          "llama-3.1-8b-instant",
         ];
     for (const key of ENV.groqApiKeys) {
       for (const m of groqModels) {
@@ -514,6 +514,37 @@ async function withCustomGpuLock<T>(fn: () => Promise<T>): Promise<T> {
 
 const llmResponseCache = new Map<string, { result: InvokeResult; expiresAt: number }>();
 let zeroGpuQuotaExhaustedUntil = 0;
+
+// Real measured usage per provider/model/key (in-memory; resets on restart / serverless cold start)
+const llmUsageTally = new Map<string, { calls: number; promptTokens: number; completionTokens: number }>();
+
+function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, response: Response): void {
+  try {
+    const usage = (data as unknown as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
+    const keyIdx = ENV.groqApiKeys.indexOf(candidate.key);
+    const geminiIdx = ENV.geminiApiKeys.indexOf(candidate.key);
+    const keyLabel = keyIdx >= 0 ? `groq-key#${keyIdx + 1}` : geminiIdx >= 0 ? `gemini-key#${geminiIdx + 1}` : "single-key";
+    const tallyKey = `${candidate.model} (${keyLabel})`;
+    const prev = llmUsageTally.get(tallyKey) || { calls: 0, promptTokens: 0, completionTokens: 0 };
+    prev.calls += 1;
+    prev.promptTokens += usage?.prompt_tokens ?? 0;
+    prev.completionTokens += usage?.completion_tokens ?? 0;
+    llmUsageTally.set(tallyKey, prev);
+    const remTokens = response.headers.get("x-ratelimit-remaining-tokens");
+    const remReqs = response.headers.get("x-ratelimit-remaining-requests");
+    console.log(
+      `[LLM usage] ${tallyKey} | prompt=${usage?.prompt_tokens ?? "?"} completion=${usage?.completion_tokens ?? "?"} total=${usage?.total_tokens ?? "?"}` +
+        (remTokens || remReqs ? ` | provider-remaining: tokens/min=${remTokens ?? "?"} requests/day=${remReqs ?? "?"}` : "") +
+        ` | running total: ${prev.calls} calls, ${prev.promptTokens + prev.completionTokens} tokens`
+    );
+  } catch {
+    // logging must never break a request
+  }
+}
+
+export function getLLMUsageStats() {
+  return Array.from(llmUsageTally.entries()).map(([name, v]) => ({ name, ...v, totalTokens: v.promptTokens + v.completionTokens }));
+}
 
 function getCacheKey(messages: unknown, schemaName?: string): string {
   try {
@@ -716,10 +747,15 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     }
     if (candidate.name.startsWith("Groq") || candidate.model.includes("gpt-oss") || candidate.model.includes("gemma-4")) {
       delete requestPayload.response_format;
-      // Smart Token Saver: 2400 tokens for structured JSON schemas, 900 tokens for chat/explanations to preserve 200K/day token pools
-      const defaultMax = isStructuredJson ? 2400 : 900;
-      const requestedMax = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : defaultMax;
-      requestPayload.max_tokens = isStructuredJson ? Math.max(requestedMax, 2200) : Math.min(requestedMax, 1000);
+      // Reasoning models spend part of max_tokens on hidden reasoning (measured: gpt-oss-20b at 900 was cut off
+      // mid-answer). Keep real headroom, and ask gpt-oss for low reasoning effort to save tokens.
+      const requestedMax = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 0;
+      requestPayload.max_tokens = isStructuredJson
+        ? Math.max(requestedMax, 2400)
+        : Math.min(Math.max(requestedMax, 1500), 2400);
+      if (candidate.model.includes("gpt-oss")) {
+        requestPayload.reasoning_effort = "low";
+      }
     }
     if (candidate.model.includes("StudentGPT")) {
       const requestedMax = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : (isStructuredJson ? 1400 : 800);
@@ -773,6 +809,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
 
       if (response.ok) {
         const data = (await response.json()) as InvokeResult;
+        recordLLMUsage(candidate, data, response);
         if (data && Array.isArray(data.choices) && data.choices.length > 0 && data.choices[0]?.message) {
           if (typeof data.choices[0].message.content === "string") {
             data.choices[0].message.content = data.choices[0].message.content
