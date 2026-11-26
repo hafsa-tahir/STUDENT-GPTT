@@ -1,4 +1,5 @@
 import { AppLoading, AuthError, StudentAppShell } from "@/components/StudentAppShell";
+import { safeExternalUrl } from "@/lib/safeUrl";
 import {
   AiSynthesisLoader,
   FloatingHeroIllustration,
@@ -941,7 +942,7 @@ export default function Research() {
                         videos.data.map(video => (
                           <a 
                             key={video.id} 
-                            href={video.url} 
+                            href={safeExternalUrl(video.url)} 
                             target="_blank" 
                             rel="noreferrer" 
                             className="group overflow-hidden border border-[#F8E7E7] bg-[#FDF3F3] transition hover:-translate-y-0.5 hover:shadow-md"
@@ -976,7 +977,7 @@ export default function Research() {
                         {community.data?.slice(0, 4).map(item => (
                           <a 
                             key={item.url} 
-                            href={item.url} 
+                            href={safeExternalUrl(item.url)} 
                             target="_blank" 
                             rel="noreferrer" 
                             className="border border-[#F8E7E7] bg-[#FDF3F3] p-3 hover:bg-[#F8E7E7] transition"
@@ -1033,7 +1034,7 @@ export default function Research() {
                             <div key={source.id} className="border border-[#F8E7E7] bg-[#FDF3F3] p-3">
                               <p className="text-[12px] font-bold text-[#724060]">{source.title}</p>
                               {source.url && (
-                                <a href={source.url} target="_blank" rel="noreferrer" className="mt-1 block truncate text-[11px] text-[#A070A1] hover:underline">
+                                <a href={safeExternalUrl(source.url)} target="_blank" rel="noopener noreferrer" className="mt-1 block truncate text-[11px] text-[#A070A1] hover:underline">
                                   {source.url}
                                 </a>
                               )}

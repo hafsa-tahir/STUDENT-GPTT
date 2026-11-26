@@ -1,5 +1,20 @@
 import { z } from "zod";
 
+/** Only http(s) URLs are accepted (rejects javascript:, data:, file:, etc. that z.string().url() would allow). */
+export const httpUrl = z
+  .string()
+  .trim()
+  .url()
+  .max(2048)
+  .refine(value => {
+    try {
+      const protocol = new URL(value).protocol;
+      return protocol === "http:" || protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, "Only http and https links are allowed.");
+
 export const subjectInput = z.object({
   name: z.string().trim().min(1, "A subject name is required").max(120),
   description: z.string().trim().max(2000).optional(),

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { getSupabaseAccessToken } from "@/lib/supabase";
 import {
   Play,
   Pause,
@@ -322,7 +323,7 @@ export const VoiceReader: React.FC<VoiceReaderProps> = ({
         if (audioRef.current) {
           audioRef.current.pause();
         }
-        const audio = new Audio(`/api/tts?text=${encodeURIComponent(textToSpeak)}`);
+        const audio = new Audio();
         audio.playbackRate = rateRef.current;
         audioRef.current = audio;
 
@@ -359,9 +360,31 @@ export const VoiceReader: React.FC<VoiceReaderProps> = ({
           }
         };
 
-        audio.play().catch(() => {
-          setIsPlaying(false);
-        });
+        // Narration text is sent in a POST body (never in the URL) together with the user's session token.
+        const ttsToken = getSupabaseAccessToken();
+        void fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(ttsToken ? { Authorization: `Bearer ${ttsToken}` } : {}) },
+          body: JSON.stringify({ text: textToSpeak }),
+        })
+          .then(async response => {
+            if (!response.ok) throw new Error("tts_unavailable");
+            return response.blob();
+          })
+          .then(blob => {
+            if (audioRef.current !== audio) return;
+            const objectUrl = URL.createObjectURL(blob);
+            const release = () => URL.revokeObjectURL(objectUrl);
+            audio.addEventListener("ended", release, { once: true });
+            audio.addEventListener("error", release, { once: true });
+            audio.src = objectUrl;
+            return audio.play();
+          })
+          .catch(() => {
+            if (audioRef.current !== audio) return;
+            if (audio.onerror) audio.onerror(new Event("error"));
+            else setIsPlaying(false);
+          });
       } catch {
         setIsPlaying(false);
       }

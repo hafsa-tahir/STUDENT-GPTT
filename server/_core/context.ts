@@ -20,23 +20,34 @@ import type { CreateExpressContextOptions } from "@trpc/server/adapters/express"
 import { createClient } from "@supabase/supabase-js";
 import type { User } from "../../drizzle/schema";
 import { getUserByOpenId, upsertUser } from "../db";
+import { logSecurityEvent } from "../security/errors";
+import { checkRateLimit, getClientIp } from "../security/rateLimit";
 
 export type TrpcContext = {
   req: CreateExpressContextOptions["req"];
   res: CreateExpressContextOptions["res"];
   user: User | null;
+  /** Internal-only reason; never sent to clients. */
   authFailureReason?: string;
+  requestId?: string;
 };
 
 let supabaseAdmin: ReturnType<typeof createClient> | null = null;
 
 const DEFAULT_SUPABASE_URL = "";
-const DEFAULT_SUPABASE_ANON_KEY = "";
 const DEFAULT_SUPABASE_SERVICE_ROLE_KEY = "";
+
+/** A user row is only re-written when it is stale or its email changed (avoids a DB write on every request). */
+const USER_SYNC_INTERVAL_MS = 10 * 60 * 1000;
+/** Max token length accepted before any network call is made. */
+const MAX_TOKEN_LENGTH = 4096;
+/** Per-instance short-circuit for IPs that exceeded the failed-auth limit. */
+const blockedIps = new Map<string, number>();
 
 function getSupabaseAdmin() {
   const url = process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || DEFAULT_SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceRoleKey) return null; // fail closed: no configuration => nobody is authenticated
   if (!supabaseAdmin) {
     supabaseAdmin = createClient(url, serviceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false },
@@ -48,31 +59,21 @@ function getSupabaseAdmin() {
   return supabaseAdmin;
 }
 
-async function getOrCreateDevUser(): Promise<User> {
-  const devOpenId = "supabase:dev-local-user";
+/** Cheap structural JWT check (3 base64url segments) so garbage tokens never trigger an outbound call. */
+export function looksLikeJwt(token: string): boolean {
+  if (token.length < 20 || token.length > MAX_TOKEN_LENGTH) return false;
+  return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(token);
+}
+
+async function recordAuthFailure(req: CreateExpressContextOptions["req"], category: string) {
+  const ip = getClientIp(req as any);
+  logSecurityEvent("auth_failed", { category, ip, path: (req.url || "").split("?")[0].slice(0, 80) });
   try {
-    await upsertUser({
-      openId: devOpenId,
-      email: "hafsatahir9898@gmail.com",
-      name: "Hafsa Tahir",
-      loginMethod: "supabase",
-    });
-    const user = await getUserByOpenId(devOpenId);
-    if (user) return user;
-  } catch (err) {
-    console.error("[Auth Dev Fallback] DB upsert failed:", err);
+    const result = await checkRateLimit({ policy: "auth", identity: `ip:${ip}` });
+    if (!result.allowed) blockedIps.set(ip, Date.now() + result.retryAfterSec * 1000);
+  } catch {
+    // limiter problems must not turn into an auth bypass; the request is already rejected
   }
-  return {
-    id: 1,
-    openId: devOpenId,
-    name: "Hafsa Tahir",
-    email: "hafsatahir9898@gmail.com",
-    loginMethod: "supabase",
-    role: "user",
-    createdAt: new Date(),
-    updatedAt: new Date(),
-    lastSignedIn: new Date(),
-  };
 }
 
 export async function authenticateSupabaseRequest(
@@ -82,63 +83,93 @@ export async function authenticateSupabaseRequest(
   const authorization = req.headers.authorization;
 
   if (!authorization || !authorization.startsWith("Bearer ")) {
-    if (failureHolder) failureHolder.reason = "Missing or malformed Authorization header";
+    if (failureHolder) failureHolder.reason = "missing_token";
     return null;
   }
 
   const token = authorization.slice("Bearer ".length).trim();
   if (!token) {
-    if (failureHolder) failureHolder.reason = "Empty token";
+    if (failureHolder) failureHolder.reason = "empty_token";
+    return null;
+  }
+
+  const ip = getClientIp(req as any);
+  const blockedUntil = blockedIps.get(ip);
+  if (blockedUntil && blockedUntil > Date.now()) {
+    if (failureHolder) failureHolder.reason = "temporarily_blocked";
+    return null;
+  }
+  if (blockedUntil) blockedIps.delete(ip);
+
+  if (!looksLikeJwt(token)) {
+    if (failureHolder) failureHolder.reason = "malformed_token";
+    await recordAuthFailure(req, "malformed_token");
     return null;
   }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    if (failureHolder) failureHolder.reason = "Supabase client initialization failed";
+    if (failureHolder) failureHolder.reason = "auth_not_configured";
     return null;
   }
 
-  const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data.user) {
-    if (failureHolder) failureHolder.reason = error?.message || "Invalid Supabase token";
+  // Server-side validation: Supabase verifies signature, issuer, audience, expiry and revocation.
+  let data: Awaited<ReturnType<typeof supabase.auth.getUser>>["data"];
+  try {
+    const result = await supabase.auth.getUser(token);
+    if (result.error || !result.data.user) {
+      if (failureHolder) failureHolder.reason = "invalid_token";
+      await recordAuthFailure(req, "invalid_token");
+      return null;
+    }
+    data = result.data;
+  } catch {
+    if (failureHolder) failureHolder.reason = "auth_provider_unavailable";
     return null;
   }
-  const externalId = `supabase:${data.user.id}`;
-  const displayName = typeof data.user.user_metadata?.full_name === "string"
-    ? data.user.user_metadata.full_name
-    : typeof data.user.user_metadata?.name === "string"
-      ? data.user.user_metadata.name
+
+  const authUser = data.user!;
+  const externalId = `supabase:${authUser.id}`;
+  const displayName = typeof authUser.user_metadata?.full_name === "string"
+    ? authUser.user_metadata.full_name
+    : typeof authUser.user_metadata?.name === "string"
+      ? authUser.user_metadata.name
       : null;
+  const email = authUser.email ?? null;
+
+  // Identity comes ONLY from the verified token. The role is never taken from the client or token metadata.
   try {
+    const existing = await getUserByOpenId(externalId);
+    const fresh =
+      existing &&
+      (existing.email ?? null) === email &&
+      Date.now() - new Date(existing.lastSignedIn).getTime() < USER_SYNC_INTERVAL_MS;
+    if (existing && fresh) return existing;
+
     await upsertUser({
       openId: externalId,
-      email: data.user.email ?? null,
-      name: displayName,
+      email,
+      // Do not overwrite a stored display name with null when metadata has none.
+      name: displayName ?? existing?.name ?? undefined,
       loginMethod: "supabase",
     });
     const syncedUser = await getUserByOpenId(externalId);
     if (syncedUser) return syncedUser;
-  } catch (err) {
-    console.error("[Auth] Database user sync failed:", err);
-  }
-
-  try {
-    const existing = await getUserByOpenId(externalId);
     if (existing) return existing;
   } catch (err) {
-    console.error("[Auth] User lookup failed:", err);
+    console.error("[Auth] Database user sync failed:", err instanceof Error ? err.message.slice(0, 120) : "unknown");
   }
 
-  // Brief retry after 600ms in case database pool connection was warming up
+  // Brief retry in case the database pool was warming up
   try {
     await new Promise(r => setTimeout(r, 600));
     const retryUser = await getUserByOpenId(externalId);
     if (retryUser) return retryUser;
   } catch (err) {
-    console.error("[Auth] User lookup retry failed:", err);
+    console.error("[Auth] User lookup retry failed:", err instanceof Error ? err.message.slice(0, 120) : "unknown");
   }
 
-  if (failureHolder) failureHolder.reason = "User profile could not be synchronized with database";
+  if (failureHolder) failureHolder.reason = "profile_sync_failed";
   return null;
 }
 
@@ -155,5 +186,6 @@ export async function createContext(
     res: opts.res,
     user,
     authFailureReason: failureHolder.reason,
+    requestId: (opts.req as unknown as { requestId?: string }).requestId,
   };
 }

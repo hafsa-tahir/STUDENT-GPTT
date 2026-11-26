@@ -8,16 +8,26 @@ import { searchResearchVideos } from "./youtubeService";
 import { searchCommunityPerspectives } from "./serpapiService";
 import { addStickyNote, askDocumentGrounded, deleteRevisionGuide, deleteStudyNote, generateRevisionGuide, generateStudyNotes, getStudyNote, listRevisionGuides, listStudyNotes } from "./notesService";
 import { COOKIE_NAME } from "../shared/const";
+import { SafeFetchError } from "./security/ssrf";
+import { StorageUnavailableError } from "./storage";
+import { isSafeUserMessage, safeErrorMessage } from "./security/errors";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
+import { limitedProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { createCourse, createStudyPlan, createStudyPlanItem, createStudySession, createSubject, createTopic, deleteCourse, deleteStudyPlan, deleteSubject, deleteTopic, ensureProfile, getDashboardData, getSubjectActivities, listCourses, listStudyPlans, listSubjects, listTopics, recordActiveStudyTime, toggleStudyPlanItem, updateCourse, updateProfile, updateStudyPlan, updateStudyPlanItem, updateStudySession, updateSubject, updateTopic } from "./db";
-import { chatConversationInput, chatMessageInput, courseInput, flashcardGenerationInput, learningModeInput, profileInput, quizGenerationInput, studyPlanInput, studyPlanItemInput, studySessionInput, subjectInput, topicInput } from "./validators";
+import { httpUrl, chatConversationInput, chatMessageInput, courseInput, flashcardGenerationInput, learningModeInput, profileInput, quizGenerationInput, studyPlanInput, studyPlanItemInput, studySessionInput, subjectInput, topicInput } from "./validators";
 
 function toApiError(error: unknown): never {
-  const message = error instanceof Error ? error.message : "Unexpected server error.";
-  if (message.endsWith("not found.")) throw new TRPCError({ code: "NOT_FOUND", message });
-  throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message });
+  if (error instanceof TRPCError) throw error;
+  if (error instanceof SafeFetchError) throw new TRPCError({ code: "BAD_REQUEST", message: error.userMessage });
+  if (error instanceof StorageUnavailableError) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: error.message });
+  const message = error instanceof Error ? error.message : "";
+  if (/database (connection )?is not (available|configured)/i.test(message)) {
+    throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "The service is temporarily unavailable. Please try again shortly." });
+  }
+  if (message.endsWith("not found.") && isSafeUserMessage(message)) throw new TRPCError({ code: "NOT_FOUND", message });
+  // Everything else: only vetted user-facing messages pass; internal details become a generic message.
+  throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: safeErrorMessage(error, undefined, { production: true }) });
 }
 
 
@@ -68,8 +78,8 @@ export const appRouter = router({
     models: protectedProcedure.query(async () => { try { return await availableChatModels(); } catch (error) { return toApiError(error); } }),
     create: protectedProcedure.input(chatConversationInput).mutation(async ({ ctx, input }) => { try { return await createChatConversation(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     get: protectedProcedure.input(z.object({ conversationId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getChatConversation(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
-    send: protectedProcedure.input(chatMessageInput).mutation(async ({ ctx, input }) => { try { return await sendChatMessage(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
-    regenerate: protectedProcedure.input(z.object({ conversationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
+    send: limitedProcedure("aiChat").input(chatMessageInput).mutation(async ({ ctx, input }) => { try { return await sendChatMessage(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    regenerate: limitedProcedure("aiChat").input(z.object({ conversationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
   }),
   documents: router({
     list: protectedProcedure
@@ -108,14 +118,14 @@ export const appRouter = router({
     get: protectedProcedure.input(z.object({ briefId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getResearchBrief(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
     create: protectedProcedure.input(z.object({ title: z.string().trim().min(3).max(220), researchQuestion: z.string().trim().min(10).max(6000), subjectId: z.number().int().positive().nullable().optional(), topicId: z.number().int().positive().nullable().optional() })).mutation(async ({ ctx, input }) => { try { return await createResearchBrief(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     createFromTopic: protectedProcedure.input(z.object({ topic: z.string().trim().min(3).max(220), subjectId: z.number().int().positive().nullable().optional() })).mutation(async ({ ctx, input }) => { try { return await createResearchBriefFromTopic(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
-    synthesize: protectedProcedure.input(z.object({ briefId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await synthesizeResearchBrief(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
-    addSource: protectedProcedure.input(z.object({ briefId: z.number().int().positive(), title: z.string().trim().min(3).max(300), url: z.string().url().max(2048).nullable().optional(), note: z.string().trim().max(12000).nullable().optional() })).mutation(async ({ ctx, input }) => { try { return await addResearchSource(ctx.user.id, input.briefId, input); } catch (error) { return toApiError(error); } }),
-    videos: protectedProcedure.input(z.object({ query: z.string().trim().min(3).max(240) })).query(async ({ input }) => { try { return await searchResearchVideos(input.query); } catch (error) { return toApiError(error); } }),
-    community: protectedProcedure.input(z.object({ query: z.string().trim().min(3).max(240) })).query(async ({ input }) => { try { return await searchCommunityPerspectives(input.query); } catch (error) { return toApiError(error); } }),
+    synthesize: limitedProcedure("research").input(z.object({ briefId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await synthesizeResearchBrief(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
+    addSource: protectedProcedure.input(z.object({ briefId: z.number().int().positive(), title: z.string().trim().min(3).max(300), url: httpUrl.nullable().optional(), note: z.string().trim().max(12000).nullable().optional() })).mutation(async ({ ctx, input }) => { try { return await addResearchSource(ctx.user.id, input.briefId, input); } catch (error) { return toApiError(error); } }),
+    videos: limitedProcedure("externalSearch").input(z.object({ query: z.string().trim().min(3).max(240) })).query(async ({ input }) => { try { return await searchResearchVideos(input.query); } catch (error) { return toApiError(error); } }),
+    community: limitedProcedure("externalSearch").input(z.object({ query: z.string().trim().min(3).max(240) })).query(async ({ input }) => { try { return await searchCommunityPerspectives(input.query); } catch (error) { return toApiError(error); } }),
     exports: protectedProcedure.input(z.object({ briefId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await listResearchExports(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
-    exportDocument: protectedProcedure.input(z.object({ briefId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await exportResearchBrief(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
+    exportDocument: limitedProcedure("research").input(z.object({ briefId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await exportResearchBrief(ctx.user.id, input.briefId); } catch (error) { return toApiError(error); } }),
     downloadExport: protectedProcedure.input(z.object({ exportId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await getResearchExportDownload(ctx.user.id, input.exportId); } catch (error) { return toApiError(error); } }),
-    summarizeSourceUrl: protectedProcedure.input(z.object({ url: z.string().url() })).mutation(async ({ input }) => { try { return await summarizeSourceUrl(input.url); } catch (error) { return toApiError(error); } }),
+    summarizeSourceUrl: limitedProcedure("urlSummary").input(z.object({ url: httpUrl })).mutation(async ({ input }) => { try { return await summarizeSourceUrl(input.url); } catch (error) { return toApiError(error); } }),
   }),
   notes: router({
     list: protectedProcedure
@@ -128,9 +138,9 @@ export const appRouter = router({
         }
       }),
     get: protectedProcedure.input(z.object({ noteId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getStudyNote(ctx.user.id, input.noteId); } catch (error) { return toApiError(error); } }),
-    generate: protectedProcedure.input(z.object({ title: z.string().trim().min(3).max(260), topic: z.string().trim().max(6000).nullable().optional(), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]), scopeLabel: z.string().trim().min(2).max(300) })).mutation(async ({ ctx, input }) => { try { return await generateStudyNotes(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    generate: limitedProcedure("notes").input(z.object({ title: z.string().trim().min(3).max(260), topic: z.string().trim().max(6000).nullable().optional(), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]), scopeLabel: z.string().trim().min(2).max(300) })).mutation(async ({ ctx, input }) => { try { return await generateStudyNotes(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     addSticky: protectedProcedure.input(z.object({ studyNoteId: z.number().int().positive(), content: z.string().trim().min(1).max(3000), color: z.enum(["yellow", "mint", "lavender", "peach"]) })).mutation(async ({ ctx, input }) => { try { return await addStickyNote(ctx.user.id, input.studyNoteId, input); } catch (error) { return toApiError(error); } }),
-    askDocument: protectedProcedure.input(z.object({ documentId: z.number().int().positive(), question: z.string().trim().min(2).max(2000), studyNoteId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => { try { return await askDocumentGrounded(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    askDocument: limitedProcedure("askDocument").input(z.object({ documentId: z.number().int().positive(), question: z.string().trim().min(2).max(2000), studyNoteId: z.number().int().positive().optional() })).mutation(async ({ ctx, input }) => { try { return await askDocumentGrounded(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     delete: protectedProcedure.input(z.object({ noteId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await deleteStudyNote(ctx.user.id, input.noteId); } catch (error) { return toApiError(error); } }),
   }),
   revision: router({
@@ -143,18 +153,18 @@ export const appRouter = router({
           return toApiError(error);
         }
       }),
-    generate: protectedProcedure.input(z.object({ title: z.string().trim().min(3).max(260), topic: z.string().trim().max(6000).nullable().optional(), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]), scopeLabel: z.string().trim().min(2).max(300) })).mutation(async ({ ctx, input }) => { try { return await generateRevisionGuide(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    generate: limitedProcedure("revision").input(z.object({ title: z.string().trim().min(3).max(260), topic: z.string().trim().max(6000).nullable().optional(), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]), scopeLabel: z.string().trim().min(2).max(300) })).mutation(async ({ ctx, input }) => { try { return await generateRevisionGuide(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     delete: protectedProcedure.input(z.object({ revisionId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await deleteRevisionGuide(ctx.user.id, input.revisionId); } catch (error) { return toApiError(error); } }),
   }),
   quizzes: router({
-    generate: protectedProcedure.input(quizGenerationInput).mutation(async ({ ctx, input }) => { try { return await generateQuiz(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    generate: limitedProcedure("quiz").input(quizGenerationInput).mutation(async ({ ctx, input }) => { try { return await generateQuiz(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     get: protectedProcedure.input(z.object({ quizId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getQuiz(ctx.user.id, input.quizId); } catch (error) { return toApiError(error); } }),
     submit: protectedProcedure.input(z.object({ quizId: z.number().int().positive(), answers: z.array(z.object({ questionId: z.number().int().positive(), answer: z.string().max(500) })) })).mutation(async ({ ctx, input }) => { try { return await submitQuiz(ctx.user.id, input.quizId, input.answers); } catch (error) { return toApiError(error); } }),
     attempts: protectedProcedure.query(async ({ ctx }) => { try { return await listQuizAttemptHistory(ctx.user.id); } catch (error) { return toApiError(error); } }),
   }),
   flashcards: router({
     list: protectedProcedure.query(async ({ ctx }) => { try { return await listFlashcards(ctx.user.id); } catch (error) { return toApiError(error); } }),
-    generate: protectedProcedure.input(flashcardGenerationInput).mutation(async ({ ctx, input }) => { try { return await generateFlashcards(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
+    generate: limitedProcedure("flashcards").input(flashcardGenerationInput).mutation(async ({ ctx, input }) => { try { return await generateFlashcards(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     review: protectedProcedure.input(z.object({ flashcardId: z.number().int().positive(), outcome: z.enum(["again", "hard", "good", "easy"]) })).mutation(async ({ ctx, input }) => { try { return await reviewFlashcard(ctx.user.id, input.flashcardId, input.outcome); } catch (error) { return toApiError(error); } }),
     reviews: protectedProcedure.query(async ({ ctx }) => { try { return await listFlashcardReviewHistory(ctx.user.id); } catch (error) { return toApiError(error); } }),
   }),

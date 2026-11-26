@@ -39,10 +39,13 @@ export function getSessionCookieOptions(
   //       ? hostname
   //       : undefined;
 
+  // The API authenticates with Bearer tokens (not cookies), so this legacy session cookie is not needed
+  // cross-site: SameSite=Lax blocks cross-site POSTs (CSRF) and Secure is forced in production.
+  const production = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
   return {
     httpOnly: true,
     path: "/",
-    sameSite: "none",
-    secure: isSecureRequest(req),
+    sameSite: "lax",
+    secure: production || isSecureRequest(req),
   };
 }

@@ -121,3 +121,11 @@ scratch/
 
 *.safetensors
 model-training/studentgpt_lora_model/tokenizer.json
+
+# Signing keys / credentials
+*.pem
+*.jks
+*.keystore
+keystore.properties
+android/local.properties
+*.p12

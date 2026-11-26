@@ -1,73 +1,51 @@
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import type { Express } from "express";
-import { ENV } from "./env";
-import { getStorageSupabase, SUPABASE_STORAGE_BUCKET, getLocalUploadsDir } from "../storage";
+import { authenticateSupabaseRequest } from "./context";
+import { logSecurityEvent } from "../security/errors";
+import {
+  assertKeyOwnedByUser,
+  getLocalUploadsDir,
+  storageGetSignedUrl,
+  StorageAccessError,
+  StorageUnavailableError,
+} from "../storage";
 
+/**
+ * Authenticated storage proxy. Requires a valid session, validates that the key is user-scoped and owned by
+ * the caller, rejects path traversal, and only ever redirects to a SHORT-LIVED signed URL (never public/cached).
+ */
 export function registerStorageProxy(app: Express) {
   app.get("/manus-storage/*", async (req, res) => {
-    const key = (req.params as Record<string, string>)[0];
-    if (!key) {
-      res.status(400).send("Missing storage key");
-      return;
-    }
+    try {
+      const user = await authenticateSupabaseRequest(req);
+      if (!user) return res.status(401).json({ error: "Authentication is required." });
 
-    // 1. Check Supabase Storage
-    const supabase = getStorageSupabase();
-    if (supabase) {
+      const rawKey = (req.params as Record<string, string>)[0] ?? "";
+      let key: string;
       try {
-        const { data } = supabase.storage.from(SUPABASE_STORAGE_BUCKET).getPublicUrl(key);
-        if (data?.publicUrl) {
-          res.set("Cache-Control", "public, max-age=86400");
-          res.redirect(302, data.publicUrl);
-          return;
-        }
+        key = assertKeyOwnedByUser(decodeURIComponent(rawKey), user.id);
       } catch {
-        // Fall through
+        logSecurityEvent("storage_denied", { userId: user.id, path: req.path.slice(0, 120) });
+        return res.status(404).json({ error: "File not found." });
       }
-    }
 
-    // 2. Check local candidate paths (handles both local dev and serverless tmp)
-    const candidates = [
-      path.join(getLocalUploadsDir(), key),
-      path.resolve(process.cwd(), "uploads", key),
-      path.join(os.tmpdir(), "studentgpt-uploads", key),
-    ];
-
-    for (const filePath of candidates) {
-      if (fs.existsSync(filePath)) {
-        res.sendFile(filePath);
-        return;
-      }
-    }
-
-    // 3. Check Forge Storage (if configured)
-    if (ENV.forgeApiUrl && ENV.forgeApiKey) {
-      try {
-        const forgeUrl = new URL(
-          "v1/storage/presign/get",
-          ENV.forgeApiUrl.replace(/\/+$/, "") + "/",
-        );
-        forgeUrl.searchParams.set("path", key);
-
-        const forgeResp = await fetch(forgeUrl, {
-          headers: { Authorization: `Bearer ${ENV.forgeApiKey}` },
-        });
-
-        if (forgeResp.ok) {
-          const { url } = (await forgeResp.json()) as { url: string };
-          if (url) {
-            res.set("Cache-Control", "no-store");
-            res.redirect(307, url);
-            return;
-          }
+      res.set("Cache-Control", "private, no-store");
+      const signed = await storageGetSignedUrl(key);
+      if (signed.startsWith("/manus-storage/")) {
+        // Development-only local file (never reachable in production). Enforce containment.
+        const base = getLocalUploadsDir();
+        const filePath = path.resolve(base, key);
+        if (!filePath.startsWith(base + path.sep) || !fs.existsSync(filePath)) {
+          return res.status(404).json({ error: "File not found." });
         }
-      } catch {
-        // Fall through
+        return res.sendFile(filePath, { dotfiles: "deny" });
       }
+      return res.redirect(302, signed);
+    } catch (error) {
+      if (error instanceof StorageUnavailableError) return res.status(503).json({ error: error.message });
+      if (error instanceof StorageAccessError) return res.status(404).json({ error: "File not found." });
+      return res.status(404).json({ error: "File not found." });
     }
-
-    res.status(404).send("File not found");
   });
 }

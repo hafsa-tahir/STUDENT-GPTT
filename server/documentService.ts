@@ -3,10 +3,18 @@ import zlib from "node:zlib";
 import { and, desc, eq } from "drizzle-orm";
 import { documentChunks, documentJobs, documents } from "../drizzle/schema";
 import { ENV } from "./_core/env";
-import { getDb } from "./db";
-import { storageGetSignedUrl, storagePut } from "./storage";
+import { assertOwnedSubject, getDb } from "./db";
+import { storageGetSignedUrl, storagePut, storageRemove } from "./storage";
+import {
+  UPLOAD_LIMITS,
+  UploadRejectedError,
+  detectFileType,
+  parseImageDataUrl,
+  sanitizeFileName,
+  withProcessingBudget,
+} from "./security/uploadValidation";
 
-const MAX_PDF_BYTES = 32 * 1024 * 1024;
+const MAX_PDF_BYTES = UPLOAD_LIMITS.maxPdfBytes;
 
 function databaseOrThrow<T>(value: T | null): T {
   if (!value) throw new Error("The database connection is not available.");
@@ -272,12 +280,33 @@ export interface UploadPrivatePdfInput {
 }
 
 export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInput) {
-  const safeName =
-    file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(-180) || "study-document.pdf";
+  const safeName = sanitizeFileName(file.name);
 
   const hasBuffer = Boolean(file.buffer && file.buffer.length > 0);
   if (hasBuffer && file.buffer!.length > MAX_PDF_BYTES) {
-    throw new Error("Document files must be 32 MB or smaller.");
+    throw new UploadRejectedError(`Document files must be ${Math.round(MAX_PDF_BYTES / (1024 * 1024))} MB or smaller.`, 413);
+  }
+  // Validate the REAL file signature (not the extension / client MIME). Only PDFs may be stored as documents.
+  if (hasBuffer && detectFileType(file.buffer) !== "pdf") {
+    throw new UploadRejectedError("Only PDF documents are supported.", 415);
+  }
+  // The target subject must belong to the uploader.
+  if (file.subjectId) await assertOwnedSubject(userId, file.subjectId);
+  if ((file.extractedText ?? "").length > UPLOAD_LIMITS.maxExtractedChars) {
+    throw new UploadRejectedError("The extracted document text is too large to process.", 413);
+  }
+  if (typeof file.pageCount === "number" && file.pageCount > UPLOAD_LIMITS.maxPages) {
+    throw new UploadRejectedError(`Documents are limited to ${UPLOAD_LIMITS.maxPages} pages.`, 413);
+  }
+  // Page images used for Vision OCR: bounded count, allowed image types only, size-capped, signature-checked.
+  const rawPageImages = Array.isArray(file.pageImages) ? file.pageImages : [];
+  if (rawPageImages.length > UPLOAD_LIMITS.maxPageImages) {
+    throw new UploadRejectedError("Too many page images were supplied.", 413);
+  }
+  for (const image of rawPageImages) {
+    if (!parseImageDataUrl(image)) {
+      throw new UploadRejectedError("A page image was too large or in an unsupported format.", 422);
+    }
   }
 
   // Ensure we always have a valid buffer for storagePut (even when large PDFs were pre-extracted in browser)
@@ -337,22 +366,45 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
           useSystemFonts: true,
           disableFontFace: true,
           isEvalSupported: false,
+          // Never execute embedded scripts or fetch remote resources referenced by the PDF.
+          enableXfa: false,
+          stopAtErrors: false,
+          maxImageSize: 4 * 1024 * 1024,
         });
-        const pdfDocument = await loadingTask.promise;
-        pageCount = pdfDocument.numPages || pageCount;
-        const pageTexts: string[] = [];
-        const maxPages = Math.min(pdfDocument.numPages, 80);
-        for (let i = 1; i <= maxPages; i++) {
-          const page = await pdfDocument.getPage(i);
-          const textContent = await page.getTextContent();
-          const pageStrings = textContent.items
-            .map((item: any) => item.str)
-            .filter(Boolean);
-          if (pageStrings.length > 0) {
-            pageTexts.push(`[Page ${i}]\n${pageStrings.join(" ")}`);
-          }
-        }
-        const extracted = pageTexts.join("\n\n").trim();
+        // Hard processing budget: a malicious/huge PDF cannot hang the function.
+        const budgetMs = UPLOAD_LIMITS.parseTimeoutMs;
+        const extractedWithBudget = await withProcessingBudget(
+          (async () => {
+            const pdfDocument = await loadingTask.promise;
+            if (pdfDocument.numPages > UPLOAD_LIMITS.maxPages) {
+              throw new UploadRejectedError(`Documents are limited to ${UPLOAD_LIMITS.maxPages} pages.`, 413);
+            }
+            pageCount = pdfDocument.numPages || pageCount;
+            const pageTexts: string[] = [];
+            let collectedChars = 0;
+            const maxPages = Math.min(pdfDocument.numPages, 80);
+            for (let i = 1; i <= maxPages; i++) {
+              const page = await pdfDocument.getPage(i);
+              const textContent = await page.getTextContent();
+              const pageStrings = textContent.items
+                .map((item: any) => item.str)
+                .filter(Boolean);
+              if (pageStrings.length > 0) {
+                const pageText = `[Page ${i}]\n${pageStrings.join(" ")}`;
+                collectedChars += pageText.length;
+                pageTexts.push(pageText);
+                if (collectedChars > UPLOAD_LIMITS.maxExtractedChars) break;
+              }
+            }
+            return pageTexts.join("\n\n").trim().slice(0, UPLOAD_LIMITS.maxExtractedChars);
+          })(),
+          budgetMs,
+          "PDF text extraction"
+        ).catch(async error => {
+          try { await loadingTask.destroy(); } catch { /* ignore */ }
+          throw error;
+        });
+        const extracted = extractedWithBudget;
         if (extracted.length > 10) {
           content = extracted;
         }
@@ -465,8 +517,10 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
       .set({ status: "complete", completedAt: new Date() })
       .where(eq(documentJobs.id, jobId));
   } catch (error) {
+    // Store a generic, safe reason (never raw parser/provider error text).
     const reason =
-      error instanceof Error ? error.message.slice(0, 1000) : "Extraction failed.";
+      error instanceof UploadRejectedError ? error.message.slice(0, 200) : "Text extraction failed for this document.";
+    console.warn("[Document] extraction failed:", error instanceof Error ? error.name : "unknown");
     await db
       .update(documents)
       .set({ status: "failed", failureReason: reason })
@@ -504,6 +558,8 @@ export async function updateDocumentSubject(
   subjectId: number | null
 ) {
   const db = databaseOrThrow(await getDb());
+  // The target subject must belong to the same user (prevents attaching a document to another user's subject).
+  if (subjectId && subjectId > 0) await assertOwnedSubject(userId, subjectId);
   await db
     .update(documents)
     .set({ subjectId: subjectId && subjectId > 0 ? subjectId : null })
@@ -520,7 +576,7 @@ export async function updateDocumentSubject(
 export async function deletePrivateDocument(userId: number, documentId: number) {
   const db = databaseOrThrow(await getDb());
   const owned = await db
-    .select({ id: documents.id })
+    .select({ id: documents.id, storageKey: documents.storageKey })
     .from(documents)
     .where(and(eq(documents.id, documentId), eq(documents.userId, userId)))
     .limit(1);
@@ -528,6 +584,8 @@ export async function deletePrivateDocument(userId: number, documentId: number) 
   await db
     .delete(documents)
     .where(and(eq(documents.id, documentId), eq(documents.userId, userId)));
+  // Remove the stored object too so deleted private files cannot be retrieved later.
+  if (owned[0].storageKey) await storageRemove(owned[0].storageKey);
   return { success: true };
 }
 

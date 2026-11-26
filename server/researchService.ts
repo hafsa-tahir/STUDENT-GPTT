@@ -5,6 +5,8 @@ import { assertOwnedSubject, getDb } from "./db";
 import { searchCommunityPerspectives } from "./serpapiService";
 import { storageGetSignedUrl, storagePut } from "./storage";
 import { searchResearchVideos } from "./youtubeService";
+import { safeFetch, SafeFetchError } from "./security/ssrf";
+import { logSecurityEvent } from "./security/errors";
 
 function database<T>(value: T | null): T { if (!value) throw new Error("The database connection is not available."); return value; }
 function content(value: unknown) { return typeof value === "string" ? value : ""; }
@@ -528,12 +530,9 @@ RULES:
 
 export async function summarizeSourceUrl(url: string): Promise<{ title: string; note: string }> {
   try {
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(8000),
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) StudentGPT Research Assistant" }
-    });
-    if (!res.ok) throw new Error("Could not fetch URL content.");
-    const html = await res.text();
+    // SSRF-safe fetch: validated destination (DNS pinned, redirects re-validated), size/time/content-type limits.
+    const fetched = await safeFetch(url, { timeoutMs: 8000, maxBytes: 1_500_000 });
+    const html = fetched.text();
     const cleanText = html
       .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, " ")
       .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, " ")
@@ -575,7 +574,13 @@ ${cleanText.slice(0, 7000)}
       note: parsed.note && parsed.note.trim() && !parsed.note.includes("<") ? parsed.note.trim() : "Summary not available for this source."
     };
   } catch (err) {
-    console.warn("[Summarize Source URL Warning]", err);
+    if (err instanceof SafeFetchError) {
+      logSecurityEvent("url_blocked", { code: err.code });
+      if (["INVALID_URL", "BLOCKED_PROTOCOL", "BLOCKED_CREDENTIALS", "BLOCKED_HOST", "BLOCKED_IP", "DNS_FAILED"].includes(err.code)) {
+        return { title: "Unavailable source", note: err.userMessage };
+      }
+    }
+    console.warn("[Summarize Source URL Warning]", err instanceof Error ? err.name : "unknown");
     try {
       const hostname = new URL(url).hostname;
       return { title: `Source from ${hostname}`, note: `Web reference at ${url}` };

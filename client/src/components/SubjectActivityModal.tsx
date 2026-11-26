@@ -1,4 +1,5 @@
 import { trpc } from "@/lib/trpc";
+import { openPrivateDocument } from "@/lib/secureDownload";
 import { uploadStudyDocument } from "@/lib/pdfUploadClient";
 import {
   BookMarked,
@@ -584,9 +585,9 @@ export function SubjectActivityModal({
                               <Zap className="h-3 w-3 text-[#A070A1]" /> Quiz
                             </button>
                             <a
-                              href={`/api/documents/${doc.id}/download`}
-                              target="_blank"
-                              rel="noreferrer"
+                              href="#"
+ onClick={(event) => { event.preventDefault(); openPrivateDocument(doc.id).catch(() => window.alert("This document could not be opened. Please sign in again and retry.")); }}
+ rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 text-[#724060] hover:bg-[#F8E7E7] transition shadow-xs"
                             >
                               <ExternalLink className="h-3 w-3 text-[#A070A1]" /> View

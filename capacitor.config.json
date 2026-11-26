@@ -4,6 +4,10 @@
   "webDir": "dist/public",
   "server": {
     "url": "https://student-gptt.vercel.app",
-    "cleartext": true
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
   }
 }

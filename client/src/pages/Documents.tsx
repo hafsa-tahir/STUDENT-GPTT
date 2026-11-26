@@ -1,4 +1,5 @@
 import { AppLoading, AuthError, StudentAppShell } from "@/components/StudentAppShell";
+import { openPrivateDocument } from "@/lib/secureDownload";
 import { HoldToDeleteButton } from "@/components/HoldToDeleteButton";
 import { SpotlightCard } from "@/components/MicroInteractions";
 import { useSupabaseAuth } from "@/contexts/SupabaseAuthContext";
@@ -527,9 +528,9 @@ export default function Documents() {
                         <Zap className="h-3.5 w-3.5 text-[#A070A1]" /> Quiz
                       </button>
                       <a
-                        href={`/api/documents/${doc.id}/download`}
-                        target="_blank"
-                        rel="noreferrer"
+                        href="#"
+ onClick={(event) => { event.preventDefault(); openPrivateDocument(doc.id).catch(() => window.alert("This document could not be opened. Please sign in again and retry.")); }}
+ rel="noopener noreferrer"
                         className="inline-flex items-center justify-center gap-1 rounded-xl bg-[#FDF3F3] py-2 text-[#724060] hover:bg-[#F8E7E7] transition shadow-2xs"
                       >
                         <ExternalLink className="h-3.5 w-3.5 text-[#A070A1]" /> View

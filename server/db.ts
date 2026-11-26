@@ -5,6 +5,7 @@ import { ENV } from "./_core/env";
 
 import mysql from "mysql2";
 import dns from "node:dns";
+import { redactString } from "./security/errors";
 
 try {
   dns.setDefaultResultOrder("ipv4first");
@@ -14,30 +15,67 @@ try {
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
-const DEFAULT_DATABASE_URL = "";
+export class DatabaseConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabaseConfigError";
+  }
+}
+
+export type DatabaseSslOptions = { rejectUnauthorized: boolean; minVersion: "TLSv1.2"; ca?: string };
+
+/**
+ * Validates DATABASE_URL and derives a TLS configuration.
+ * - Production (NODE_ENV=production or Vercel): TLS is ALWAYS on with certificate verification. No downgrade path.
+ * - Local development against localhost may run without TLS; DB_SSL_INSECURE_DEV=true (dev only) skips verification.
+ * - DB_SSL_CA may carry a PEM CA bundle (use \n for newlines) for providers with a private CA.
+ * Error messages never include the connection string.
+ */
+export function resolveDatabaseConfig(env: NodeJS.ProcessEnv = process.env): { uri: string; ssl: DatabaseSslOptions | undefined } {
+  const raw = (env.DATABASE_URL ?? "").trim();
+  if (!raw) throw new DatabaseConfigError("The database is not configured.");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new DatabaseConfigError("The database configuration is invalid.");
+  }
+  if (parsed.protocol !== "mysql:" && parsed.protocol !== "mysql2:") {
+    throw new DatabaseConfigError("The database configuration is invalid.");
+  }
+  const production = env.NODE_ENV === "production" || Boolean(env.VERCEL);
+  const localHost = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsed.hostname);
+  if (localHost && !production) {
+    return { uri: raw.split("?")[0], ssl: undefined };
+  }
+  const insecureDev = env.DB_SSL_INSECURE_DEV === "true" && !production;
+  const ca = env.DB_SSL_CA ? env.DB_SSL_CA.replace(/\\n/g, "\n") : undefined;
+  return {
+    uri: raw.split("?")[0],
+    ssl: { rejectUnauthorized: !insecureDev, minVersion: "TLSv1.2", ...(ca ? { ca } : {}) },
+  };
+}
 
 export async function getDb() {
   if (!_db) {
     try {
-      const url = process.env.DATABASE_URL || DEFAULT_DATABASE_URL;
-      const baseUrl = url.split("?")[0];
+      const config = resolveDatabaseConfig();
       const pool = mysql.createPool({
-        uri: baseUrl,
-        ssl: {
-          rejectUnauthorized: false,
-        },
-        connectTimeout: 20000,
+        uri: config.uri,
+        ssl: config.ssl,
+        connectTimeout: 10000,
         waitForConnections: true,
         connectionLimit: 10,
         enableKeepAlive: true,
         keepAliveInitialDelay: 10000,
         maxIdle: 2,
         idleTimeout: 30000,
-        queueLimit: 0,
+        // Bounded wait queue: when the pool is saturated callers get a controlled error instead of waiting forever.
+        queueLimit: 50,
       });
       _db = drizzle(pool);
     } catch (error) {
-      console.warn("[Database] Failed to connect:", error);
+      console.warn("[Database] Failed to initialise connection:", redactString(error instanceof Error ? error.message : String(error)));
     }
   }
   return _db;
@@ -96,6 +134,8 @@ export async function ensureProfile(userId: number, name?: string | null) {
 }
 
 export async function updateProfile(userId: number, input: { preferredName?: string | null; studyLevel?: string | null; timezone: string }) {
+  // Only an explicit allowlist of profile fields may be written (no mass assignment of userId/role/etc.).
+  input = { preferredName: input.preferredName, studyLevel: input.studyLevel, timezone: input.timezone };
   const db = requireDb(await getDb());
   await ensureProfile(userId);
   await db.update(profiles).set(input).where(eq(profiles.userId, userId));
@@ -326,6 +366,7 @@ export async function recordActiveStudyTime(
   input: { minutes: number; subjectId?: number | null }
 ) {
   const db = requireDb(await getDb());
+  if (input.subjectId) await assertOwnedSubject(userId, input.subjectId);
   const now = new Date();
   const startOfDay = new Date(now);
   startOfDay.setHours(0, 0, 0, 0);
@@ -352,7 +393,7 @@ export async function recordActiveStudyTime(
         endedAt: now,
         ...(input.subjectId ? { subjectId: input.subjectId } : {})
       })
-      .where(eq(studySessions.id, existing[0].id));
+      .where(and(eq(studySessions.id, existing[0].id), eq(studySessions.userId, userId)));
     return { sessionId: existing[0].id, minutesStudied: updatedMinutes };
   } else {
     const result = await db.insert(studySessions).values({

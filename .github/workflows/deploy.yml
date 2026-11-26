@@ -24,9 +24,9 @@ jobs:
 
       - name: Build
         run: pnpm build
+        # The privileged service-role key is intentionally NOT exposed to the build step.
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
       - name: Deploy to Netlify
         run: npx netlify-cli deploy --prod --dir=dist/public --functions=netlify/functions --no-build --auth=${{ secrets.NETLIFY_AUTH_TOKEN }} --site=fc1e04ee-c498-43ea-b872-9c823c10fc26

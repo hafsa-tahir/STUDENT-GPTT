@@ -1,0 +1,185 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+/**
+ * Cross-user (IDOR / BOLA) integration tests with two isolated test users.
+ *
+ * REQUIRES a dedicated MySQL/TiDB TEST database (schema already migrated):
+ *   TEST_DATABASE_URL=mysql://user:pass@host:4000/studentgpt_test pnpm vitest run server/security/authz.integration.test.ts
+ *
+ * Safety: refuses to run unless the database name contains "test". Creates two throw-away users and
+ * deletes them (cascade) afterwards. The LLM is mocked and must never be invoked for unauthorized access.
+ * Skipped (not failed) when TEST_DATABASE_URL is not set - see SECURITY_TEST_REPORT.md.
+ */
+
+const testDbUrl = process.env.TEST_DATABASE_URL;
+const dbName = testDbUrl ? new URL(testDbUrl).pathname.replace(/^\//, "") : "";
+const enabled = Boolean(testDbUrl) && /test/i.test(dbName);
+
+vi.mock("../_core/llm", async importOriginal => {
+  const actual = await importOriginal<typeof import("../_core/llm")>();
+  return { ...actual, invokeLLM: vi.fn(async () => { throw new Error("LLM_MUST_NOT_BE_CALLED_FOR_UNAUTHORIZED_ACCESS"); }) };
+});
+
+describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", () => {
+  let dbm: typeof import("../db");
+  let docs: typeof import("../documentService");
+  let notes: typeof import("../notesService");
+  let chat: typeof import("../chatService");
+  let learn: typeof import("../learningArtifactsService");
+  let research: typeof import("../researchService");
+  let store: typeof import("../storage");
+  let schema: typeof import("../../drizzle/schema");
+  let drizzleOps: typeof import("drizzle-orm");
+
+  let A: number;
+  let B: number;
+  const a: Record<string, number> = {};
+  let bSubjectId = 0;
+  let bConversationId = 0;
+  let aDocKey = "";
+
+  beforeAll(async () => {
+    process.env.DATABASE_URL = testDbUrl!;
+    process.env.NODE_ENV = "test";
+    dbm = await import("../db");
+    docs = await import("../documentService");
+    notes = await import("../notesService");
+    chat = await import("../chatService");
+    learn = await import("../learningArtifactsService");
+    research = await import("../researchService");
+    store = await import("../storage");
+    schema = await import("../../drizzle/schema");
+    drizzleOps = await import("drizzle-orm");
+
+    const suffix = Math.random().toString(36).slice(2, 10);
+    await dbm.upsertUser({ openId: `supabase:authz-test-a-${suffix}`, name: "Test A", email: `a-${suffix}@example.test`, loginMethod: "supabase" });
+    await dbm.upsertUser({ openId: `supabase:authz-test-b-${suffix}`, name: "Test B", email: `b-${suffix}@example.test`, loginMethod: "supabase" });
+    A = (await dbm.getUserByOpenId(`supabase:authz-test-a-${suffix}`))!.id;
+    B = (await dbm.getUserByOpenId(`supabase:authz-test-b-${suffix}`))!.id;
+
+    // ---- Student A's resources ----
+    const subject = await dbm.createSubject(A, { name: "A subject", color: "#4f46e5" });
+    a.subject = subject.id;
+    a.course = (await dbm.createCourse(A, { subjectId: a.subject, name: "A course" })).id;
+    a.topic = (await dbm.createTopic(A, { subjectId: a.subject, name: "A topic" })).id;
+    a.plan = (await dbm.createStudyPlan(A, { subjectId: a.subject, title: "A plan" })).id;
+    a.planItem = (await dbm.createStudyPlanItem(A, { planId: a.plan, title: "A item", estimatedMinutes: 30 })).id;
+    a.session = (await dbm.createStudySession(A, { subjectId: a.subject, startedAt: new Date(), minutesStudied: 5 })).id;
+    bSubjectId = (await dbm.createSubject(B, { name: "B subject", color: "#4f46e5" })).id;
+    bConversationId = (await chat.createChatConversation(B, { learningMode: "teach" })).id;
+
+    const db = (await dbm.getDb())!;
+    aDocKey = `private/student-documents/${A}/authz-test-${suffix}.pdf`;
+    const doc = await db.insert(schema.documents).values({ userId: A, subjectId: a.subject, storageKey: aDocKey, originalName: "a.pdf", mimeType: "application/pdf", byteSize: 10, status: "ready", extractedText: "A private text" });
+    a.doc = Number(doc[0].insertId);
+    const note = await db.insert(schema.studyNotes).values({ userId: A, subjectId: a.subject, documentId: a.doc, title: "A note", scopeType: "document", scopeLabel: "all", content: { overview: "x" } });
+    a.note = Number(note[0].insertId);
+    const guide = await db.insert(schema.revisionGuides).values({ userId: A, documentId: a.doc, title: "A guide", scopeLabel: "all", content: { x: 1 } });
+    a.guide = Number(guide[0].insertId);
+    a.conversation = (await chat.createChatConversation(A, { learningMode: "teach", subjectId: a.subject })).id;
+    const quiz = await db.insert(schema.quizzes).values({ userId: A, title: "A quiz", sourceType: "topic", difficulty: "easy" });
+    a.quiz = Number(quiz[0].insertId);
+    await db.insert(schema.quizQuestions).values({ quizId: a.quiz, position: 1, questionType: "short_answer", prompt: "q", correctAnswer: "a", explanation: "e" });
+    const card = await db.insert(schema.flashcards).values({ userId: A, front: "f", back: "b", sourceType: "topic" });
+    a.card = Number(card[0].insertId);
+    a.brief = (await research.createResearchBrief(A, { title: "A research", researchQuestion: "What is the private question of A?", subjectId: a.subject })).brief.id;
+    const exp = await db.insert(schema.researchExports).values({ userId: A, researchBriefId: a.brief, fileName: "a.md", storageKey: `users/${A}/research-exports/${a.brief}/authz-test.md`, mimeType: "text/markdown", byteSize: 3 });
+    a.export = Number(exp[0].insertId);
+  }, 60_000);
+
+  afterAll(async () => {
+    const db = await dbm?.getDb();
+    if (!db || !A || !B) return;
+    await db.delete(schema.users).where(drizzleOps.inArray(schema.users.id, [A, B])); // cascades to all child rows
+  });
+
+  const notFound = /not found/i;
+
+  it("subjects, courses, topics, plans, items, sessions", async () => {
+    await expect(dbm.updateSubject(B, a.subject, { name: "pwned" })).rejects.toThrow(notFound);
+    await expect(dbm.deleteSubject(B, a.subject)).rejects.toThrow(notFound);
+    await expect(dbm.getSubjectActivities(B, a.subject)).rejects.toThrow(notFound);
+    await expect(dbm.updateCourse(B, a.course, { name: "pwned" })).rejects.toThrow(notFound);
+    await expect(dbm.deleteCourse(B, a.course)).rejects.toThrow(notFound);
+    await expect(dbm.updateTopic(B, a.topic, { name: "pwned" })).rejects.toThrow(notFound);
+    await expect(dbm.deleteTopic(B, a.topic)).rejects.toThrow(notFound);
+    await expect(dbm.updateStudyPlan(B, a.plan, { title: "pwned" })).rejects.toThrow(notFound);
+    await expect(dbm.deleteStudyPlan(B, a.plan)).rejects.toThrow(notFound);
+    await expect(dbm.updateStudyPlanItem(B, a.planItem, { title: "pwned" })).rejects.toThrow(notFound);
+    await expect(dbm.toggleStudyPlanItem(B, a.planItem, true)).rejects.toThrow(notFound);
+    await expect(dbm.updateStudySession(B, a.session, { minutesStudied: 99 })).rejects.toThrow(notFound);
+  });
+
+  it("cannot attach new resources to another user's parent", async () => {
+    await expect(dbm.createCourse(B, { subjectId: a.subject, name: "x" })).rejects.toThrow(notFound);
+    await expect(dbm.createTopic(B, { subjectId: a.subject, name: "x" })).rejects.toThrow(notFound);
+    await expect(dbm.createStudyPlan(B, { subjectId: a.subject, title: "x" })).rejects.toThrow(notFound);
+    await expect(dbm.createStudyPlanItem(B, { planId: a.plan, title: "x", estimatedMinutes: 30 })).rejects.toThrow(notFound);
+    await expect(dbm.createStudySession(B, { subjectId: a.subject, startedAt: new Date(), minutesStudied: 5 })).rejects.toThrow(notFound);
+    await expect(dbm.createStudySession(B, { planItemId: a.planItem, startedAt: new Date(), minutesStudied: 5 })).rejects.toThrow(notFound);
+    await expect(dbm.recordActiveStudyTime(B, { minutes: 1, subjectId: a.subject })).rejects.toThrow(notFound);
+    await expect(chat.createChatConversation(B, { learningMode: "teach", subjectId: a.subject })).rejects.toThrow(notFound);
+    await expect(research.createResearchBrief(B, { title: "x", researchQuestion: "a long enough question here", subjectId: a.subject })).rejects.toThrow(notFound);
+    await expect(docs.updateDocumentSubject(A, a.doc, bSubjectId)).rejects.toThrow(notFound); // A cannot move own doc into B's subject
+  });
+
+  it("listings never include another user's rows", async () => {
+    expect((await dbm.listSubjects(B)).some(s => s.id === a.subject)).toBe(false);
+    expect(await dbm.listCourses(B)).toEqual([]);
+    expect(await dbm.listTopics(B)).toEqual([]);
+    expect(await dbm.listStudyPlans(B)).toEqual([]);
+    expect(await docs.listPrivateDocuments(B)).toEqual([]);
+    expect((await notes.listStudyNotes(B)).some(n => n.id === a.note)).toBe(false);
+    expect((await notes.listRevisionGuides(B)).some(g => g.id === a.guide)).toBe(false);
+    expect((await chat.listChatConversations(B)).some(c => c.id === a.conversation)).toBe(false);
+    expect((await learn.listFlashcards(B)).some(c => c.id === a.card)).toBe(false);
+    expect((await research.listResearchBriefs(B)).some(r => r.id === a.brief)).toBe(false);
+  });
+
+  it("documents: download, move, delete and use as AI context", async () => {
+    await expect(docs.getPrivateDocumentDownload(B, a.doc)).rejects.toThrow(notFound);
+    await expect(docs.updateDocumentSubject(B, a.doc, null)).rejects.toThrow(notFound);
+    await expect(docs.deletePrivateDocument(B, a.doc)).rejects.toThrow(notFound);
+    await expect(notes.askDocumentGrounded(B, { documentId: a.doc, question: "What does it say?" })).rejects.toThrow();
+    const input = { title: "x", scopeType: "document" as const, scopeLabel: "all", documentId: a.doc };
+    await expect(notes.generateStudyNotes(B, input)).rejects.toThrow();
+    await expect(notes.generateRevisionGuide(B, input)).rejects.toThrow();
+    await expect(learn.generateQuiz(B, { title: "x", topic: "x", documentId: a.doc, scopeType: "document", questionCount: 3, difficulty: "easy" })).rejects.toThrow();
+    await expect(learn.generateFlashcards(B, { topic: "x", documentId: a.doc, scopeType: "document" })).rejects.toThrow();
+  });
+
+  it("notes, sticky notes", async () => {
+    await expect(notes.getStudyNote(B, a.note)).rejects.toThrow(notFound);
+    await expect(notes.addStickyNote(B, a.note, { content: "x", color: "yellow" })).rejects.toThrow(notFound);
+    await expect(notes.deleteStudyNote(B, a.note)).rejects.toThrow(notFound);
+    await expect(notes.deleteRevisionGuide(B, a.guide)).rejects.toThrow();
+  });
+
+  it("chat conversations and document-grounded chat", async () => {
+    await expect(chat.getChatConversation(B, a.conversation)).rejects.toThrow(notFound);
+    await expect(chat.sendChatMessage(B, { conversationId: a.conversation, content: "hi" })).rejects.toThrow(notFound);
+    await expect(chat.regenerateChatMessage(B, a.conversation)).rejects.toThrow(notFound);
+    await expect(chat.sendChatMessage(B, { conversationId: bConversationId, content: "summarise", documentId: a.doc })).rejects.toThrow();
+  });
+
+  it("quizzes and flashcards", async () => {
+    await expect(learn.getQuiz(B, a.quiz)).rejects.toThrow(notFound);
+    await expect(learn.submitQuiz(B, a.quiz, [])).rejects.toThrow(notFound);
+    await expect(learn.reviewFlashcard(B, a.card, "good")).rejects.toThrow();
+  });
+
+  it("research briefs, sources and exports", async () => {
+    await expect(research.getResearchBrief(B, a.brief)).rejects.toThrow(notFound);
+    await expect(research.addResearchSource(B, a.brief, { title: "x" })).rejects.toThrow(notFound);
+    await expect(research.listResearchExports(B, a.brief)).rejects.toThrow(notFound);
+    await expect(research.getResearchExportDownload(B, a.export)).rejects.toThrow(notFound);
+    await expect(research.exportResearchBrief(B, a.brief)).rejects.toThrow(notFound);
+    await expect(research.synthesizeResearchBrief(B, a.brief)).rejects.toThrow(notFound);
+  });
+
+  it("storage keys are bound to their owner", () => {
+    expect(store.assertKeyOwnedByUser(aDocKey, A)).toBe(aDocKey);
+    expect(() => store.assertKeyOwnedByUser(aDocKey, B)).toThrow();
+  });
+});
+

@@ -54,7 +54,8 @@ describe("auth.logout", () => {
     expect(clearedCookies[0]?.options).toMatchObject({
       maxAge: -1,
       secure: true,
-      sameSite: "none",
+      // Hardened from "none": the API authenticates with Bearer tokens, so the legacy cookie is not needed cross-site.
+      sameSite: "lax",
       httpOnly: true,
       path: "/",
     });
