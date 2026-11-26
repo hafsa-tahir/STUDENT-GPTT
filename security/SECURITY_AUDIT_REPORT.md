@@ -9,10 +9,10 @@ Legend for **Status**: ✅ fixed & tested · 🟡 fixed in code, live verificati
 | Severity | Found | Fixed in code | Needs live verification / owner action |
 |---|---|---|---|
 | Critical | 3 | 3 | 1 (bucket still public in production) |
-| High | 9 | 9 | 3 (DB TLS live, Redis live, HF Space) |
-| Medium | 11 | 9 | 2 |
-| Low | 4 | 2 | 2 |
-| Informational | 3 | – | – |
+| High | 9 | 8 (SEC-11, the public HF Space, is not code-fixable here) | 4 (DB TLS live, Redis live, CSP/Space, bucket) |
+| Medium | 12 | 11 (SEC-24 strict AI-JSON schemas remain; SEC-20 partial) | 3 |
+| Low | 4 | 2 | 2 (accepted/not changed) |
+| Informational | 2 | – | – |
 | **Total** | **30** | | |
 
 Dependencies (separate): `pnpm audit --prod` went from **2 critical / 12 high / 32 moderate / 12 low** to **0 critical / 0 high / 26 moderate / 9 low** (see §3).
