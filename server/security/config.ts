@@ -8,8 +8,14 @@ export function validateRuntimeEnvironment(env: NodeJS.ProcessEnv = process.env)
   for (const name of ["DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"]) {
     if (!env[name]) errors.push(`Required environment variable ${name} is not set (related features will fail closed).`);
   }
-  if (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN) {
-    warnings.push("UPSTASH_REDIS_REST_URL/TOKEN are not set: rate limits fall back to per-instance memory and are NOT consistent across serverless instances.");
+  if ((env.RATE_LIMIT_BACKEND ?? "").toLowerCase() === "redis" && (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN)) {
+    warnings.push("RATE_LIMIT_BACKEND=redis but the Upstash credentials are missing: the database backend is used instead.");
+  }
+  if ((env.RATE_LIMIT_BACKEND ?? "").toLowerCase() === "memory") {
+    warnings.push("RATE_LIMIT_BACKEND=memory is ignored in production: rate limits use the database (apply drizzle migration 0006 first; expensive endpoints answer 503 until the tables exist).");
+  }
+  if (!env.CRON_SECRET || env.CRON_SECRET.length < 16) {
+    warnings.push("CRON_SECRET is not set (or shorter than 16 characters): the daily cleanup route is disabled and expired rate-limit rows are only removed opportunistically.");
   }
   if (!env.ALLOWED_ORIGINS) {
     warnings.push("ALLOWED_ORIGINS is not set: only the default production origin is allowed by CORS.");

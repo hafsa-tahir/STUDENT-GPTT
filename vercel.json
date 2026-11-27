@@ -2,6 +2,9 @@
   "version": 2,
   "buildCommand": "npm run build",
   "outputDirectory": "dist/public",
+  "crons": [
+    { "path": "/api/maintenance/cleanup", "schedule": "17 3 * * *" }
+  ],
   "headers": [
     {
       "source": "/(.*)",

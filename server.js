@@ -1,523 +1,386 @@
-// server/_core/index.ts
-import "dotenv/config";
-import { createServer } from "http";
-import net2 from "net";
-
-// server/_core/vite.ts
-import express from "express";
-import fs from "fs";
-import { nanoid } from "nanoid";
-import path2 from "path";
-import { createServer as createViteServer } from "vite";
-
-// vite.config.ts
-import { jsxLocPlugin } from "@builder.io/vite-plugin-jsx-loc";
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
-import path from "node:path";
-import { defineConfig } from "vite";
-var PROJECT_ROOT = import.meta.dirname;
-var LOG_DIR = path.join(PROJECT_ROOT, ".manus-logs");
-var MAX_LOG_SIZE_BYTES = 1 * 1024 * 1024;
-var TRIM_TARGET_BYTES = Math.floor(MAX_LOG_SIZE_BYTES * 0.6);
-var plugins = [react(), tailwindcss(), jsxLocPlugin()];
-var vite_config_default = defineConfig({
-  plugins,
-  resolve: {
-    alias: {
-      "@": path.resolve(import.meta.dirname, "client", "src"),
-      "@shared": path.resolve(import.meta.dirname, "shared"),
-      "@assets": path.resolve(import.meta.dirname, "attached_assets")
-    }
-  },
-  envDir: path.resolve(import.meta.dirname),
-  envPrefix: ["VITE_", "SUPABASE_"],
-  root: path.resolve(import.meta.dirname, "client"),
-  publicDir: path.resolve(import.meta.dirname, "client", "public"),
-  build: {
-    outDir: path.resolve(import.meta.dirname, "dist/public"),
-    emptyOutDir: true
-  },
-  server: {
-    host: true,
-    allowedHosts: [
-      ".trycloudflare.com",
-      ".manuspre.computer",
-      ".manus.computer",
-      ".manus-asia.computer",
-      ".manuscomputer.ai",
-      ".manusvm.computer",
-      "localhost",
-      "127.0.0.1"
-    ],
-    fs: {
-      strict: true,
-      deny: ["**/.*"]
-    }
-  }
-});
-
-// server/_core/vite.ts
-async function setupVite(app2, server) {
-  const serverOptions = {
-    middlewareMode: true,
-    hmr: { server },
-    allowedHosts: true
-  };
-  const vite = await createViteServer({
-    ...vite_config_default,
-    configFile: false,
-    server: serverOptions,
-    appType: "custom"
-  });
-  app2.use(vite.middlewares);
-  app2.use("*", async (req, res, next) => {
-    const url = req.originalUrl;
-    try {
-      const clientTemplate = path2.resolve(
-        import.meta.dirname,
-        "../..",
-        "client",
-        "index.html"
-      );
-      let template = await fs.promises.readFile(clientTemplate, "utf-8");
-      template = template.replace(
-        `src="/src/main.tsx"`,
-        `src="/src/main.tsx?v=${nanoid()}"`
-      );
-      const page = await vite.transformIndexHtml(url, template);
-      res.status(200).set({ "Content-Type": "text/html" }).end(page);
-    } catch (e) {
-      vite.ssrFixStacktrace(e);
-      next(e);
-    }
-  });
-}
-function serveStatic(app2) {
-  const distPath = process.env.NODE_ENV === "development" ? path2.resolve(import.meta.dirname, "../..", "dist", "public") : path2.resolve(import.meta.dirname, "public");
-  if (!fs.existsSync(distPath)) {
-    console.error(
-      `Could not find the build directory: ${distPath}, make sure to build the client first`
-    );
-  }
-  app2.use(express.static(distPath));
-  app2.use("*", (_req, res) => {
-    res.sendFile(path2.resolve(distPath, "index.html"));
-  });
-}
-
-// server/app.ts
-import express2 from "express";
-import { z as z4 } from "zod";
-import { createExpressMiddleware } from "@trpc/server/adapters/express";
-
-// shared/const.ts
-var COOKIE_NAME = "app_session_id";
-var ONE_YEAR_MS = 1e3 * 60 * 60 * 24 * 365;
-var AXIOS_TIMEOUT_MS = 3e4;
-var UNAUTHED_ERR_MSG = "Please login (10001)";
-var NOT_ADMIN_ERR_MSG = "You do not have required permission (10002)";
-var OAUTH_STATE_COOKIE = "__Host-oauth_state";
-var decodeOAuthState = (state) => {
-  let decoded;
-  try {
-    decoded = atob(state);
-  } catch {
-    return { redirectUri: "" };
-  }
-  try {
-    const parsed = JSON.parse(decoded);
-    if (parsed && typeof parsed.redirectUri === "string") return parsed;
-  } catch {
-  }
-  return { redirectUri: decoded };
+var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// server/_core/oauth.ts
-import { parse as parseCookieHeader2 } from "cookie";
-
-// server/db.ts
-import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/mysql2";
-
 // drizzle/schema.ts
-import { boolean, index, int, json, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
-var users = mysqlTable("users", {
-  id: int("id").autoincrement().primaryKey(),
-  openId: varchar("openId", { length: 64 }).notNull().unique(),
-  name: text("name"),
-  email: varchar("email", { length: 320 }),
-  loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "admin"]).default("user").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-  lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull()
+import { bigint, boolean, index, int, json, mediumtext, mysqlEnum, mysqlTable, primaryKey, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+var users, profiles, subjects, courses, topics, researchBriefs, researchSources, researchExports, studyNotes, stickyNotes, revisionGuides, conversations, messages, documents, documentJobs, documentChunks, messageSources, quizzes, quizQuestions, quizAttempts, attemptAnswers, flashcards, flashcardReviews, studyPlans, studyPlanItems, studySessions, progressEvents, usageCounters, aiRequests, rateLimitCounters, rateLimitSlots, aiProviderQuota;
+var init_schema = __esm({
+  "drizzle/schema.ts"() {
+    "use strict";
+    users = mysqlTable("users", {
+      id: int("id").autoincrement().primaryKey(),
+      openId: varchar("openId", { length: 64 }).notNull().unique(),
+      name: text("name"),
+      email: varchar("email", { length: 320 }),
+      loginMethod: varchar("loginMethod", { length: 64 }),
+      role: mysqlEnum("role", ["user", "admin"]).default("user").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+      lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull()
+    });
+    profiles = mysqlTable("profiles", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      preferredName: varchar("preferredName", { length: 120 }),
+      studyLevel: varchar("studyLevel", { length: 80 }),
+      timezone: varchar("timezone", { length: 80 }).default("UTC").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [uniqueIndex("profiles_user_id_unique").on(table.userId)]);
+    subjects = mysqlTable("subjects", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      name: varchar("name", { length: 120 }).notNull(),
+      description: text("description"),
+      color: varchar("color", { length: 16 }).default("#4f46e5").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("subjects_user_created_idx").on(table.userId, table.createdAt)]);
+    courses = mysqlTable("courses", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").notNull().references(() => subjects.id, { onDelete: "cascade" }),
+      name: varchar("name", { length: 160 }).notNull(),
+      code: varchar("code", { length: 48 }),
+      description: text("description"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("courses_user_subject_idx").on(table.userId, table.subjectId)]);
+    topics = mysqlTable("topics", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").notNull().references(() => subjects.id, { onDelete: "cascade" }),
+      courseId: int("courseId").references(() => courses.id, { onDelete: "set null" }),
+      name: varchar("name", { length: 160 }).notNull(),
+      notes: mediumtext("notes"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("topics_user_subject_idx").on(table.userId, table.subjectId)]);
+    researchBriefs = mysqlTable("researchBriefs", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      topicId: int("topicId").references(() => topics.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 220 }).notNull(),
+      researchQuestion: mediumtext("researchQuestion").notNull(),
+      status: mysqlEnum("status", ["draft", "generating", "ready", "failed"]).default("draft").notNull(),
+      overview: mediumtext("overview"),
+      keyConcepts: json("keyConcepts"),
+      studyQuestions: json("studyQuestions"),
+      actionPlan: json("actionPlan"),
+      boardContent: json("boardContent"),
+      model: varchar("model", { length: 100 }),
+      failureReason: text("failureReason"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("research_briefs_user_updated_idx").on(table.userId, table.updatedAt), index("research_briefs_user_subject_idx").on(table.userId, table.subjectId)]);
+    researchSources = mysqlTable("researchSources", {
+      id: int("id").autoincrement().primaryKey(),
+      researchBriefId: int("researchBriefId").notNull().references(() => researchBriefs.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      title: varchar("title", { length: 300 }).notNull(),
+      url: varchar("url", { length: 2048 }),
+      sourceType: mysqlEnum("sourceType", ["user_note", "document", "generated_reference"]).default("generated_reference").notNull(),
+      note: mediumtext("note"),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("research_sources_brief_idx").on(table.researchBriefId), index("research_sources_user_idx").on(table.userId)]);
+    researchExports = mysqlTable("researchExports", {
+      id: int("id").autoincrement().primaryKey(),
+      researchBriefId: int("researchBriefId").notNull().references(() => researchBriefs.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      fileName: varchar("fileName", { length: 320 }).notNull(),
+      storageKey: varchar("storageKey", { length: 512 }).notNull().unique(),
+      mimeType: varchar("mimeType", { length: 120 }).notNull(),
+      byteSize: int("byteSize").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("research_exports_user_brief_idx").on(table.userId, table.researchBriefId), index("research_exports_user_created_idx").on(table.userId, table.createdAt)]);
+    studyNotes = mysqlTable("studyNotes", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 260 }).notNull(),
+      scopeType: mysqlEnum("scopeType", ["topic", "chapter", "section", "range", "document"]).notNull(),
+      scopeLabel: varchar("scopeLabel", { length: 300 }).notNull(),
+      content: json("content").notNull(),
+      model: varchar("model", { length: 100 }),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("study_notes_user_updated_idx").on(table.userId, table.updatedAt), index("study_notes_user_document_idx").on(table.userId, table.documentId)]);
+    stickyNotes = mysqlTable("stickyNotes", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      studyNoteId: int("studyNoteId").notNull().references(() => studyNotes.id, { onDelete: "cascade" }),
+      content: text("content").notNull(),
+      color: varchar("color", { length: 24 }).default("yellow").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("sticky_notes_user_study_note_idx").on(table.userId, table.studyNoteId)]);
+    revisionGuides = mysqlTable("revisionGuides", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 260 }).notNull(),
+      scopeLabel: varchar("scopeLabel", { length: 300 }).notNull(),
+      content: json("content").notNull(),
+      model: varchar("model", { length: 100 }),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("revision_guides_user_created_idx").on(table.userId, table.createdAt), index("revision_guides_user_document_idx").on(table.userId, table.documentId)]);
+    conversations = mysqlTable("conversations", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 180 }).notNull(),
+      learningMode: mysqlEnum("learningMode", ["explain", "teach", "simplify", "examples", "step_by_step", "quiz_me", "practice", "exam_prep"]).default("teach").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("conversations_user_updated_idx").on(table.userId, table.updatedAt)]);
+    messages = mysqlTable("messages", {
+      id: int("id").autoincrement().primaryKey(),
+      conversationId: int("conversationId").notNull().references(() => conversations.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      role: mysqlEnum("role", ["user", "assistant", "system"]).notNull(),
+      content: mediumtext("content").notNull(),
+      model: varchar("model", { length: 100 }),
+      generationStatus: mysqlEnum("generationStatus", ["complete", "failed", "cancelled"]).default("complete").notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("messages_conversation_created_idx").on(table.conversationId, table.createdAt), index("messages_user_created_idx").on(table.userId, table.createdAt)]);
+    documents = mysqlTable("documents", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      storageKey: varchar("storageKey", { length: 512 }).notNull().unique(),
+      originalName: varchar("originalName", { length: 255 }).notNull(),
+      mimeType: varchar("mimeType", { length: 120 }).notNull(),
+      byteSize: int("byteSize").notNull(),
+      status: mysqlEnum("status", ["uploading", "queued", "processing", "ready", "failed", "deleted"]).default("uploading").notNull(),
+      pageCount: int("pageCount"),
+      extractedText: mediumtext("extractedText"),
+      extractionFingerprint: varchar("extractionFingerprint", { length: 128 }),
+      failureReason: text("failureReason"),
+      processedAt: timestamp("processedAt"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("documents_user_status_idx").on(table.userId, table.status), index("documents_user_created_idx").on(table.userId, table.createdAt)]);
+    documentJobs = mysqlTable("documentJobs", {
+      id: int("id").autoincrement().primaryKey(),
+      documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      jobType: mysqlEnum("jobType", ["scan", "extract", "chunk", "embed", "index"]).notNull(),
+      status: mysqlEnum("status", ["queued", "running", "complete", "failed"]).default("queued").notNull(),
+      attempts: int("attempts").default(0).notNull(),
+      errorMessage: text("errorMessage"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      completedAt: timestamp("completedAt")
+    }, (table) => [index("document_jobs_document_status_idx").on(table.documentId, table.status)]);
+    documentChunks = mysqlTable("documentChunks", {
+      id: int("id").autoincrement().primaryKey(),
+      documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      chunkIndex: int("chunkIndex").notNull(),
+      content: mediumtext("content").notNull(),
+      pageStart: int("pageStart"),
+      pageEnd: int("pageEnd"),
+      sectionLabel: varchar("sectionLabel", { length: 255 }),
+      tokenCount: int("tokenCount").notNull(),
+      contentHash: varchar("contentHash", { length: 128 }).notNull(),
+      embedding: json("embedding"),
+      embeddingModel: varchar("embeddingModel", { length: 100 }),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [uniqueIndex("document_chunks_document_index_unique").on(table.documentId, table.chunkIndex), index("document_chunks_user_document_idx").on(table.userId, table.documentId)]);
+    messageSources = mysqlTable("messageSources", {
+      id: int("id").autoincrement().primaryKey(),
+      messageId: int("messageId").notNull().references(() => messages.id, { onDelete: "cascade" }),
+      documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
+      documentChunkId: int("documentChunkId").references(() => documentChunks.id, { onDelete: "set null" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      citationLabel: varchar("citationLabel", { length: 255 }).notNull(),
+      pageStart: int("pageStart"),
+      pageEnd: int("pageEnd"),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("message_sources_message_idx").on(table.messageId), index("message_sources_user_document_idx").on(table.userId, table.documentId)]);
+    quizzes = mysqlTable("quizzes", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 200 }).notNull(),
+      difficulty: mysqlEnum("difficulty", ["easy", "medium", "hard"]).default("medium").notNull(),
+      sourceType: mysqlEnum("sourceType", ["topic", "document", "conversation"]).notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("quizzes_user_created_idx").on(table.userId, table.createdAt)]);
+    quizQuestions = mysqlTable("quizQuestions", {
+      id: int("id").autoincrement().primaryKey(),
+      quizId: int("quizId").notNull().references(() => quizzes.id, { onDelete: "cascade" }),
+      position: int("position").notNull(),
+      questionType: mysqlEnum("questionType", ["multiple_choice", "true_false", "short_answer"]).notNull(),
+      prompt: mediumtext("prompt").notNull(),
+      options: json("options"),
+      correctAnswer: mediumtext("correctAnswer").notNull(),
+      explanation: mediumtext("explanation").notNull()
+    }, (table) => [uniqueIndex("quiz_questions_quiz_position_unique").on(table.quizId, table.position)]);
+    quizAttempts = mysqlTable("quizAttempts", {
+      id: int("id").autoincrement().primaryKey(),
+      quizId: int("quizId").notNull().references(() => quizzes.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      score: int("score").notNull(),
+      totalQuestions: int("totalQuestions").notNull(),
+      completedAt: timestamp("completedAt").defaultNow().notNull()
+    }, (table) => [index("quiz_attempts_user_completed_idx").on(table.userId, table.completedAt)]);
+    attemptAnswers = mysqlTable("attemptAnswers", {
+      id: int("id").autoincrement().primaryKey(),
+      attemptId: int("attemptId").notNull().references(() => quizAttempts.id, { onDelete: "cascade" }),
+      questionId: int("questionId").notNull().references(() => quizQuestions.id, { onDelete: "cascade" }),
+      answer: mediumtext("answer").notNull(),
+      isCorrect: boolean("isCorrect").notNull()
+    }, (table) => [uniqueIndex("attempt_answers_attempt_question_unique").on(table.attemptId, table.questionId)]);
+    flashcards = mysqlTable("flashcards", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
+      front: mediumtext("front").notNull(),
+      back: mediumtext("back").notNull(),
+      sourceType: mysqlEnum("sourceType", ["topic", "document", "conversation"]).notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("flashcards_user_created_idx").on(table.userId, table.createdAt)]);
+    flashcardReviews = mysqlTable("flashcardReviews", {
+      id: int("id").autoincrement().primaryKey(),
+      flashcardId: int("flashcardId").notNull().references(() => flashcards.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      outcome: mysqlEnum("outcome", ["again", "hard", "good", "easy"]).notNull(),
+      reviewedAt: timestamp("reviewedAt").defaultNow().notNull()
+    }, (table) => [index("flashcard_reviews_user_reviewed_idx").on(table.userId, table.reviewedAt)]);
+    studyPlans = mysqlTable("studyPlans", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      title: varchar("title", { length: 200 }).notNull(),
+      examDate: timestamp("examDate"),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [index("study_plans_user_exam_idx").on(table.userId, table.examDate)]);
+    studyPlanItems = mysqlTable("studyPlanItems", {
+      id: int("id").autoincrement().primaryKey(),
+      planId: int("planId").notNull().references(() => studyPlans.id, { onDelete: "cascade" }),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      title: varchar("title", { length: 255 }).notNull(),
+      notes: text("notes"),
+      scheduledFor: timestamp("scheduledFor"),
+      estimatedMinutes: int("estimatedMinutes").default(30).notNull(),
+      completedAt: timestamp("completedAt"),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("study_plan_items_user_schedule_idx").on(table.userId, table.scheduledFor), index("study_plan_items_plan_idx").on(table.planId)]);
+    studySessions = mysqlTable("studySessions", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
+      planItemId: int("planItemId").references(() => studyPlanItems.id, { onDelete: "set null" }),
+      startedAt: timestamp("startedAt").notNull(),
+      endedAt: timestamp("endedAt"),
+      minutesStudied: int("minutesStudied").default(0).notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("study_sessions_user_started_idx").on(table.userId, table.startedAt)]);
+    progressEvents = mysqlTable("progressEvents", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      eventType: mysqlEnum("eventType", ["subject_created", "topic_created", "session_completed", "quiz_completed", "flashcard_reviewed", "document_ready", "plan_item_completed"]).notNull(),
+      entityType: varchar("entityType", { length: 64 }).notNull(),
+      entityId: int("entityId").notNull(),
+      metadata: json("metadata"),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("progress_events_user_created_idx").on(table.userId, table.createdAt)]);
+    usageCounters = mysqlTable("usageCounters", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      periodKey: varchar("periodKey", { length: 16 }).notNull(),
+      chatRequests: int("chatRequests").default(0).notNull(),
+      generatedTokens: int("generatedTokens").default(0).notNull(),
+      uploadBytes: int("uploadBytes").default(0).notNull(),
+      createdAt: timestamp("createdAt").defaultNow().notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [uniqueIndex("usage_counters_user_period_unique").on(table.userId, table.periodKey)]);
+    aiRequests = mysqlTable("aiRequests", {
+      id: int("id").autoincrement().primaryKey(),
+      userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
+      feature: mysqlEnum("feature", ["chat", "quiz", "flashcards", "embedding", "document_qa"]).notNull(),
+      model: varchar("model", { length: 100 }),
+      status: mysqlEnum("status", ["started", "complete", "failed", "rate_limited"]).notNull(),
+      promptTokens: int("promptTokens").default(0).notNull(),
+      completionTokens: int("completionTokens").default(0).notNull(),
+      latencyMs: int("latencyMs"),
+      errorCode: varchar("errorCode", { length: 100 }),
+      createdAt: timestamp("createdAt").defaultNow().notNull()
+    }, (table) => [index("ai_requests_user_feature_created_idx").on(table.userId, table.feature, table.createdAt)]);
+    rateLimitCounters = mysqlTable("rateLimitCounters", {
+      bucketKey: varchar("bucketKey", { length: 64 }).primaryKey(),
+      policy: varchar("policy", { length: 32 }).notNull(),
+      w0Start: bigint("w0Start", { mode: "number" }).default(0).notNull(),
+      w0Count: int("w0Count").default(0).notNull(),
+      w1Start: bigint("w1Start", { mode: "number" }).default(0).notNull(),
+      w1Count: int("w1Count").default(0).notNull(),
+      w2Start: bigint("w2Start", { mode: "number" }).default(0).notNull(),
+      w2Count: int("w2Count").default(0).notNull(),
+      expiresAt: bigint("expiresAt", { mode: "number" }).notNull()
+    }, (table) => [index("rate_limit_counters_expires_idx").on(table.expiresAt)]);
+    rateLimitSlots = mysqlTable("rateLimitSlots", {
+      bucketKey: varchar("bucketKey", { length: 64 }).notNull(),
+      slot: int("slot").notNull(),
+      token: varchar("token", { length: 36 }),
+      expiresAtMs: bigint("expiresAtMs", { mode: "number" }).default(0).notNull()
+    }, (table) => [primaryKey({ columns: [table.bucketKey, table.slot] }), index("rate_limit_slots_expires_idx").on(table.expiresAtMs)]);
+    aiProviderQuota = mysqlTable("aiProviderQuota", {
+      providerKey: varchar("providerKey", { length: 96 }).notNull(),
+      dayKey: int("dayKey").notNull(),
+      requests: int("requests").default(0).notNull(),
+      promptTokens: bigint("promptTokens", { mode: "number" }).default(0).notNull(),
+      completionTokens: bigint("completionTokens", { mode: "number" }).default(0).notNull(),
+      rateLimited: int("rateLimited").default(0).notNull(),
+      cooldownUntil: bigint("cooldownUntil", { mode: "number" }).default(0).notNull(),
+      updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
+    }, (table) => [primaryKey({ columns: [table.providerKey, table.dayKey] })]);
+  }
 });
-var profiles = mysqlTable("profiles", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  preferredName: varchar("preferredName", { length: 120 }),
-  studyLevel: varchar("studyLevel", { length: 80 }),
-  timezone: varchar("timezone", { length: 80 }).default("UTC").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [uniqueIndex("profiles_user_id_unique").on(table.userId)]);
-var subjects = mysqlTable("subjects", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  name: varchar("name", { length: 120 }).notNull(),
-  description: text("description"),
-  color: varchar("color", { length: 16 }).default("#4f46e5").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("subjects_user_created_idx").on(table.userId, table.createdAt)]);
-var courses = mysqlTable("courses", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").notNull().references(() => subjects.id, { onDelete: "cascade" }),
-  name: varchar("name", { length: 160 }).notNull(),
-  code: varchar("code", { length: 48 }),
-  description: text("description"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("courses_user_subject_idx").on(table.userId, table.subjectId)]);
-var topics = mysqlTable("topics", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").notNull().references(() => subjects.id, { onDelete: "cascade" }),
-  courseId: int("courseId").references(() => courses.id, { onDelete: "set null" }),
-  name: varchar("name", { length: 160 }).notNull(),
-  notes: mediumtext("notes"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("topics_user_subject_idx").on(table.userId, table.subjectId)]);
-var researchBriefs = mysqlTable("researchBriefs", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  topicId: int("topicId").references(() => topics.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 220 }).notNull(),
-  researchQuestion: mediumtext("researchQuestion").notNull(),
-  status: mysqlEnum("status", ["draft", "generating", "ready", "failed"]).default("draft").notNull(),
-  overview: mediumtext("overview"),
-  keyConcepts: json("keyConcepts"),
-  studyQuestions: json("studyQuestions"),
-  actionPlan: json("actionPlan"),
-  boardContent: json("boardContent"),
-  model: varchar("model", { length: 100 }),
-  failureReason: text("failureReason"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("research_briefs_user_updated_idx").on(table.userId, table.updatedAt), index("research_briefs_user_subject_idx").on(table.userId, table.subjectId)]);
-var researchSources = mysqlTable("researchSources", {
-  id: int("id").autoincrement().primaryKey(),
-  researchBriefId: int("researchBriefId").notNull().references(() => researchBriefs.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  title: varchar("title", { length: 300 }).notNull(),
-  url: varchar("url", { length: 2048 }),
-  sourceType: mysqlEnum("sourceType", ["user_note", "document", "generated_reference"]).default("generated_reference").notNull(),
-  note: mediumtext("note"),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("research_sources_brief_idx").on(table.researchBriefId), index("research_sources_user_idx").on(table.userId)]);
-var researchExports = mysqlTable("researchExports", {
-  id: int("id").autoincrement().primaryKey(),
-  researchBriefId: int("researchBriefId").notNull().references(() => researchBriefs.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  fileName: varchar("fileName", { length: 320 }).notNull(),
-  storageKey: varchar("storageKey", { length: 512 }).notNull().unique(),
-  mimeType: varchar("mimeType", { length: 120 }).notNull(),
-  byteSize: int("byteSize").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("research_exports_user_brief_idx").on(table.userId, table.researchBriefId), index("research_exports_user_created_idx").on(table.userId, table.createdAt)]);
-var studyNotes = mysqlTable("studyNotes", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 260 }).notNull(),
-  scopeType: mysqlEnum("scopeType", ["topic", "chapter", "section", "range", "document"]).notNull(),
-  scopeLabel: varchar("scopeLabel", { length: 300 }).notNull(),
-  content: json("content").notNull(),
-  model: varchar("model", { length: 100 }),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("study_notes_user_updated_idx").on(table.userId, table.updatedAt), index("study_notes_user_document_idx").on(table.userId, table.documentId)]);
-var stickyNotes = mysqlTable("stickyNotes", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  studyNoteId: int("studyNoteId").notNull().references(() => studyNotes.id, { onDelete: "cascade" }),
-  content: text("content").notNull(),
-  color: varchar("color", { length: 24 }).default("yellow").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("sticky_notes_user_study_note_idx").on(table.userId, table.studyNoteId)]);
-var revisionGuides = mysqlTable("revisionGuides", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 260 }).notNull(),
-  scopeLabel: varchar("scopeLabel", { length: 300 }).notNull(),
-  content: json("content").notNull(),
-  model: varchar("model", { length: 100 }),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("revision_guides_user_created_idx").on(table.userId, table.createdAt), index("revision_guides_user_document_idx").on(table.userId, table.documentId)]);
-var conversations = mysqlTable("conversations", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 180 }).notNull(),
-  learningMode: mysqlEnum("learningMode", ["explain", "teach", "simplify", "examples", "step_by_step", "quiz_me", "practice", "exam_prep"]).default("teach").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("conversations_user_updated_idx").on(table.userId, table.updatedAt)]);
-var messages = mysqlTable("messages", {
-  id: int("id").autoincrement().primaryKey(),
-  conversationId: int("conversationId").notNull().references(() => conversations.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  role: mysqlEnum("role", ["user", "assistant", "system"]).notNull(),
-  content: mediumtext("content").notNull(),
-  model: varchar("model", { length: 100 }),
-  generationStatus: mysqlEnum("generationStatus", ["complete", "failed", "cancelled"]).default("complete").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("messages_conversation_created_idx").on(table.conversationId, table.createdAt), index("messages_user_created_idx").on(table.userId, table.createdAt)]);
-var documents = mysqlTable("documents", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  storageKey: varchar("storageKey", { length: 512 }).notNull().unique(),
-  originalName: varchar("originalName", { length: 255 }).notNull(),
-  mimeType: varchar("mimeType", { length: 120 }).notNull(),
-  byteSize: int("byteSize").notNull(),
-  status: mysqlEnum("status", ["uploading", "queued", "processing", "ready", "failed", "deleted"]).default("uploading").notNull(),
-  pageCount: int("pageCount"),
-  extractedText: mediumtext("extractedText"),
-  extractionFingerprint: varchar("extractionFingerprint", { length: 128 }),
-  failureReason: text("failureReason"),
-  processedAt: timestamp("processedAt"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("documents_user_status_idx").on(table.userId, table.status), index("documents_user_created_idx").on(table.userId, table.createdAt)]);
-var documentJobs = mysqlTable("documentJobs", {
-  id: int("id").autoincrement().primaryKey(),
-  documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  jobType: mysqlEnum("jobType", ["scan", "extract", "chunk", "embed", "index"]).notNull(),
-  status: mysqlEnum("status", ["queued", "running", "complete", "failed"]).default("queued").notNull(),
-  attempts: int("attempts").default(0).notNull(),
-  errorMessage: text("errorMessage"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  completedAt: timestamp("completedAt")
-}, (table) => [index("document_jobs_document_status_idx").on(table.documentId, table.status)]);
-var documentChunks = mysqlTable("documentChunks", {
-  id: int("id").autoincrement().primaryKey(),
-  documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  chunkIndex: int("chunkIndex").notNull(),
-  content: mediumtext("content").notNull(),
-  pageStart: int("pageStart"),
-  pageEnd: int("pageEnd"),
-  sectionLabel: varchar("sectionLabel", { length: 255 }),
-  tokenCount: int("tokenCount").notNull(),
-  contentHash: varchar("contentHash", { length: 128 }).notNull(),
-  embedding: json("embedding"),
-  embeddingModel: varchar("embeddingModel", { length: 100 }),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [uniqueIndex("document_chunks_document_index_unique").on(table.documentId, table.chunkIndex), index("document_chunks_user_document_idx").on(table.userId, table.documentId)]);
-var messageSources = mysqlTable("messageSources", {
-  id: int("id").autoincrement().primaryKey(),
-  messageId: int("messageId").notNull().references(() => messages.id, { onDelete: "cascade" }),
-  documentId: int("documentId").notNull().references(() => documents.id, { onDelete: "cascade" }),
-  documentChunkId: int("documentChunkId").references(() => documentChunks.id, { onDelete: "set null" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  citationLabel: varchar("citationLabel", { length: 255 }).notNull(),
-  pageStart: int("pageStart"),
-  pageEnd: int("pageEnd"),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("message_sources_message_idx").on(table.messageId), index("message_sources_user_document_idx").on(table.userId, table.documentId)]);
-var quizzes = mysqlTable("quizzes", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 200 }).notNull(),
-  difficulty: mysqlEnum("difficulty", ["easy", "medium", "hard"]).default("medium").notNull(),
-  sourceType: mysqlEnum("sourceType", ["topic", "document", "conversation"]).notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("quizzes_user_created_idx").on(table.userId, table.createdAt)]);
-var quizQuestions = mysqlTable("quizQuestions", {
-  id: int("id").autoincrement().primaryKey(),
-  quizId: int("quizId").notNull().references(() => quizzes.id, { onDelete: "cascade" }),
-  position: int("position").notNull(),
-  questionType: mysqlEnum("questionType", ["multiple_choice", "true_false", "short_answer"]).notNull(),
-  prompt: mediumtext("prompt").notNull(),
-  options: json("options"),
-  correctAnswer: mediumtext("correctAnswer").notNull(),
-  explanation: mediumtext("explanation").notNull()
-}, (table) => [uniqueIndex("quiz_questions_quiz_position_unique").on(table.quizId, table.position)]);
-var quizAttempts = mysqlTable("quizAttempts", {
-  id: int("id").autoincrement().primaryKey(),
-  quizId: int("quizId").notNull().references(() => quizzes.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  score: int("score").notNull(),
-  totalQuestions: int("totalQuestions").notNull(),
-  completedAt: timestamp("completedAt").defaultNow().notNull()
-}, (table) => [index("quiz_attempts_user_completed_idx").on(table.userId, table.completedAt)]);
-var attemptAnswers = mysqlTable("attemptAnswers", {
-  id: int("id").autoincrement().primaryKey(),
-  attemptId: int("attemptId").notNull().references(() => quizAttempts.id, { onDelete: "cascade" }),
-  questionId: int("questionId").notNull().references(() => quizQuestions.id, { onDelete: "cascade" }),
-  answer: mediumtext("answer").notNull(),
-  isCorrect: boolean("isCorrect").notNull()
-}, (table) => [uniqueIndex("attempt_answers_attempt_question_unique").on(table.attemptId, table.questionId)]);
-var flashcards = mysqlTable("flashcards", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  documentId: int("documentId").references(() => documents.id, { onDelete: "set null" }),
-  front: mediumtext("front").notNull(),
-  back: mediumtext("back").notNull(),
-  sourceType: mysqlEnum("sourceType", ["topic", "document", "conversation"]).notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("flashcards_user_created_idx").on(table.userId, table.createdAt)]);
-var flashcardReviews = mysqlTable("flashcardReviews", {
-  id: int("id").autoincrement().primaryKey(),
-  flashcardId: int("flashcardId").notNull().references(() => flashcards.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  outcome: mysqlEnum("outcome", ["again", "hard", "good", "easy"]).notNull(),
-  reviewedAt: timestamp("reviewedAt").defaultNow().notNull()
-}, (table) => [index("flashcard_reviews_user_reviewed_idx").on(table.userId, table.reviewedAt)]);
-var studyPlans = mysqlTable("studyPlans", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  title: varchar("title", { length: 200 }).notNull(),
-  examDate: timestamp("examDate"),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [index("study_plans_user_exam_idx").on(table.userId, table.examDate)]);
-var studyPlanItems = mysqlTable("studyPlanItems", {
-  id: int("id").autoincrement().primaryKey(),
-  planId: int("planId").notNull().references(() => studyPlans.id, { onDelete: "cascade" }),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  title: varchar("title", { length: 255 }).notNull(),
-  notes: text("notes"),
-  scheduledFor: timestamp("scheduledFor"),
-  estimatedMinutes: int("estimatedMinutes").default(30).notNull(),
-  completedAt: timestamp("completedAt"),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("study_plan_items_user_schedule_idx").on(table.userId, table.scheduledFor), index("study_plan_items_plan_idx").on(table.planId)]);
-var studySessions = mysqlTable("studySessions", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  subjectId: int("subjectId").references(() => subjects.id, { onDelete: "set null" }),
-  planItemId: int("planItemId").references(() => studyPlanItems.id, { onDelete: "set null" }),
-  startedAt: timestamp("startedAt").notNull(),
-  endedAt: timestamp("endedAt"),
-  minutesStudied: int("minutesStudied").default(0).notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("study_sessions_user_started_idx").on(table.userId, table.startedAt)]);
-var progressEvents = mysqlTable("progressEvents", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  eventType: mysqlEnum("eventType", ["subject_created", "topic_created", "session_completed", "quiz_completed", "flashcard_reviewed", "document_ready", "plan_item_completed"]).notNull(),
-  entityType: varchar("entityType", { length: 64 }).notNull(),
-  entityId: int("entityId").notNull(),
-  metadata: json("metadata"),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("progress_events_user_created_idx").on(table.userId, table.createdAt)]);
-var usageCounters = mysqlTable("usageCounters", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  periodKey: varchar("periodKey", { length: 16 }).notNull(),
-  chatRequests: int("chatRequests").default(0).notNull(),
-  generatedTokens: int("generatedTokens").default(0).notNull(),
-  uploadBytes: int("uploadBytes").default(0).notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull()
-}, (table) => [uniqueIndex("usage_counters_user_period_unique").on(table.userId, table.periodKey)]);
-var aiRequests = mysqlTable("aiRequests", {
-  id: int("id").autoincrement().primaryKey(),
-  userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }),
-  feature: mysqlEnum("feature", ["chat", "quiz", "flashcards", "embedding", "document_qa"]).notNull(),
-  model: varchar("model", { length: 100 }),
-  status: mysqlEnum("status", ["started", "complete", "failed", "rate_limited"]).notNull(),
-  promptTokens: int("promptTokens").default(0).notNull(),
-  completionTokens: int("completionTokens").default(0).notNull(),
-  latencyMs: int("latencyMs"),
-  errorCode: varchar("errorCode", { length: 100 }),
-  createdAt: timestamp("createdAt").defaultNow().notNull()
-}, (table) => [index("ai_requests_user_feature_created_idx").on(table.userId, table.feature, table.createdAt)]);
 
 // server/_core/env.ts
 import "dotenv/config";
-var ENV = {
-  appId: process.env.VITE_APP_ID ?? "",
-  cookieSecret: process.env.JWT_SECRET ?? "",
-  databaseUrl: process.env.DATABASE_URL ?? "",
-  oAuthServerUrl: process.env.OAUTH_SERVER_URL ?? "",
-  ownerOpenId: process.env.OWNER_OPEN_ID ?? "",
-  isProduction: process.env.NODE_ENV === "production",
-  forgeApiUrl: process.env.BUILT_IN_FORGE_API_URL ?? "",
-  forgeApiKey: process.env.BUILT_IN_FORGE_API_KEY ?? "",
-  openrouterApiUrl: process.env.OPENROUTER_API_URL ?? "https://openrouter.ai/api/v1",
-  openrouterApiKey: process.env.OPENROUTER_API_KEY ?? "",
-  openrouterModel: process.env.OPENROUTER_MODEL ?? "openrouter/free",
-  openrouterFallbackModels: (process.env.OPENROUTER_FALLBACK_MODELS ?? "nvidia/nemotron-3.5-lightning:free,liquid/lfm-2.5-2.6b:free,google/gemma-4-26b-a4b-it:free").split(",").map((model) => model.trim()).filter(Boolean),
-  groqApiKeys: (process.env.GROQ_API_KEYS ?? process.env.GROQ_API_KEY ?? "").split(",").map((k) => k.trim()).filter(Boolean),
-  geminiApiKeys: (process.env.GEMINI_API_KEYS ?? process.env.GEMINI_API_KEY ?? "").split(",").map((k) => k.trim()).filter((k) => k.length > 10 && (k.startsWith("AIzaSy") || k.startsWith("AQ."))),
-  serpApiKey: process.env.SERPAPI_KEY ?? "",
-  youtubeApiKey: process.env.YOUTUBE_DATA_API_KEY ?? "",
-  customModelApiUrl: process.env.CUSTOM_MODEL_API_URL ?? "https://hafsatahir69-studentgpt-server.hf.space",
-  customModelApiKey: process.env.CUSTOM_MODEL_API_KEY ?? "studentgpt-custom-lora"
-};
-
-// server/db.ts
-import mysql from "mysql2";
-import dns from "node:dns";
+var ENV;
+var init_env = __esm({
+  "server/_core/env.ts"() {
+    "use strict";
+    ENV = {
+      appId: process.env.VITE_APP_ID ?? "",
+      cookieSecret: process.env.JWT_SECRET ?? "",
+      databaseUrl: process.env.DATABASE_URL ?? "",
+      oAuthServerUrl: process.env.OAUTH_SERVER_URL ?? "",
+      ownerOpenId: process.env.OWNER_OPEN_ID ?? "",
+      isProduction: process.env.NODE_ENV === "production",
+      forgeApiUrl: process.env.BUILT_IN_FORGE_API_URL ?? "",
+      forgeApiKey: process.env.BUILT_IN_FORGE_API_KEY ?? "",
+      openrouterApiUrl: process.env.OPENROUTER_API_URL ?? "https://openrouter.ai/api/v1",
+      openrouterApiKey: process.env.OPENROUTER_API_KEY ?? "",
+      openrouterModel: process.env.OPENROUTER_MODEL ?? "openrouter/free",
+      openrouterFallbackModels: (process.env.OPENROUTER_FALLBACK_MODELS ?? "nvidia/nemotron-3.5-lightning:free,liquid/lfm-2.5-2.6b:free,google/gemma-4-26b-a4b-it:free").split(",").map((model) => model.trim()).filter(Boolean),
+      groqApiKeys: (process.env.GROQ_API_KEYS ?? process.env.GROQ_API_KEY ?? "").split(",").map((k) => k.trim()).filter(Boolean),
+      geminiApiKeys: (process.env.GEMINI_API_KEYS ?? process.env.GEMINI_API_KEY ?? "").split(",").map((k) => k.trim()).filter((k) => k.length > 10 && (k.startsWith("AIzaSy") || k.startsWith("AQ."))),
+      serpApiKey: process.env.SERPAPI_KEY ?? "",
+      youtubeApiKey: process.env.YOUTUBE_DATA_API_KEY ?? "",
+      customModelApiUrl: process.env.CUSTOM_MODEL_API_URL ?? "https://hafsatahir69-studentgpt-server.hf.space",
+      customModelApiKey: process.env.CUSTOM_MODEL_API_KEY ?? "studentgpt-custom-lora"
+    };
+  }
+});
 
 // server/security/errors.ts
 import crypto2 from "node:crypto";
-var GENERIC_ERROR_MESSAGE = "Something went wrong. Please try again.";
-var UNSAFE_MESSAGE_PATTERN = new RegExp(
-  [
-    "\\bsql\\b",
-    "mysql",
-    "drizzle",
-    "ECONN\\w*",
-    "ENOTFOUND",
-    "ETIMEDOUT",
-    "EAI_AGAIN",
-    "getaddrinfo",
-    "socket hang up",
-    "\\bat\\s+[\\w.<>$]+\\s*\\(",
-    "node_modules",
-    "[A-Za-z]:\\\\",
-    "\\/(?:app|var|usr|home|tmp|opt|root|etc)\\/",
-    "bearer",
-    "authorization",
-    "api[_ -]?key",
-    "secret",
-    "password",
-    "service[_ -]?role",
-    "supabase",
-    "postgres",
-    "\\bjwt\\b",
-    "access token",
-    "refresh token",
-    "failed query",
-    "params:",
-    "insert into",
-    "select .+ from",
-    "cannot read propert",
-    "is not a function",
-    "json at position",
-    "undefined",
-    "\\[object",
-    "https?:\\/\\/"
-  ].join("|"),
-  "i"
-);
 function isSafeUserMessage(message) {
   if (typeof message !== "string") return false;
   const trimmed = message.trim();
@@ -537,9 +400,6 @@ function safeErrorMessage(error, fallback = GENERIC_ERROR_MESSAGE, options = {})
 function newRequestId() {
   return crypto2.randomUUID();
 }
-var SENSITIVE_KEY = /token|authorization|password|secret|api[-_]?key|cookie|bearer|credential|service[-_]?role|jwt|prompt|content|text|body|document|email/i;
-var SECRET_VALUE = /(AIza[\w-]{16,}|gsk_[\w]{16,}|sk-or-[\w-]{16,}|sk-[\w-]{20,}|hf_[\w]{20,}|eyJ[\w-]{10,}\.[\w-]{5,}\.[\w-]*)/g;
-var URL_CREDENTIALS = /\/\/[^/\s:@]+:[^@\s]+@/g;
 function redactString(value) {
   return value.replace(SECRET_VALUE, "[REDACTED]").replace(URL_CREDENTIALS, "//[REDACTED]@").slice(0, 300);
 }
@@ -576,19 +436,686 @@ function logInternalError(error, context = {}) {
   });
   return requestId;
 }
+var GENERIC_ERROR_MESSAGE, UNSAFE_MESSAGE_PATTERN, SENSITIVE_KEY, SECRET_VALUE, URL_CREDENTIALS;
+var init_errors = __esm({
+  "server/security/errors.ts"() {
+    "use strict";
+    GENERIC_ERROR_MESSAGE = "Something went wrong. Please try again.";
+    UNSAFE_MESSAGE_PATTERN = new RegExp(
+      [
+        "\\bsql\\b",
+        "mysql",
+        "drizzle",
+        "ECONN\\w*",
+        "ENOTFOUND",
+        "ETIMEDOUT",
+        "EAI_AGAIN",
+        "getaddrinfo",
+        "socket hang up",
+        "\\bat\\s+[\\w.<>$]+\\s*\\(",
+        "node_modules",
+        "[A-Za-z]:\\\\",
+        "\\/(?:app|var|usr|home|tmp|opt|root|etc)\\/",
+        "bearer",
+        "authorization",
+        "api[_ -]?key",
+        "secret",
+        "password",
+        "service[_ -]?role",
+        "supabase",
+        "postgres",
+        "\\bjwt\\b",
+        "access token",
+        "refresh token",
+        "failed query",
+        "params:",
+        "insert into",
+        "select .+ from",
+        "cannot read propert",
+        "is not a function",
+        "json at position",
+        "undefined",
+        "\\[object",
+        "https?:\\/\\/"
+      ].join("|"),
+      "i"
+    );
+    SENSITIVE_KEY = /token|authorization|password|secret|api[-_]?key|cookie|bearer|credential|service[-_]?role|jwt|prompt|content|text|body|document|email/i;
+    SECRET_VALUE = /(AIza[\w-]{16,}|gsk_[\w]{16,}|sk-or-[\w-]{16,}|sk-[\w-]{20,}|hf_[\w]{20,}|eyJ[\w-]{10,}\.[\w-]{5,}\.[\w-]*)/g;
+    URL_CREDENTIALS = /\/\/[^/\s:@]+:[^@\s]+@/g;
+  }
+});
+
+// server/security/rateLimitStores.ts
+import { createHash, randomUUID } from "node:crypto";
+function assertSafeInt(value, label) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`invalid ${label}`);
+  return value;
+}
+function validateWindows(windows) {
+  if (windows.length < 1 || windows.length > 3) throw new Error("1 to 3 windows are supported");
+  for (const w2 of windows) {
+    assertSafeInt(w2.limit, "limit");
+    if (assertSafeInt(w2.windowSec, "windowSec") < 1) throw new Error("invalid windowSec");
+  }
+}
+var NO_LEASE, RATE_LIMIT_DDL, bucketOf, DatabaseStore, MAX_MEM_KEYS, MemoryStore, REDIS_TIMEOUT_MS, RedisStore;
+var init_rateLimitStores = __esm({
+  "server/security/rateLimitStores.ts"() {
+    "use strict";
+    NO_LEASE = { acquired: false, release: async () => void 0 };
+    RATE_LIMIT_DDL = [
+      `CREATE TABLE IF NOT EXISTS \`rateLimitCounters\` (
+    \`bucketKey\` varchar(64) NOT NULL,
+    \`policy\` varchar(32) NOT NULL,
+    \`w0Start\` bigint NOT NULL DEFAULT 0,
+    \`w0Count\` int NOT NULL DEFAULT 0,
+    \`w1Start\` bigint NOT NULL DEFAULT 0,
+    \`w1Count\` int NOT NULL DEFAULT 0,
+    \`w2Start\` bigint NOT NULL DEFAULT 0,
+    \`w2Count\` int NOT NULL DEFAULT 0,
+    \`expiresAt\` bigint NOT NULL,
+    PRIMARY KEY (\`bucketKey\`),
+    KEY \`rate_limit_counters_expires_idx\` (\`expiresAt\`)
+  )`,
+      `CREATE TABLE IF NOT EXISTS \`rateLimitSlots\` (
+    \`bucketKey\` varchar(64) NOT NULL,
+    \`slot\` int NOT NULL,
+    \`token\` varchar(36),
+    \`expiresAtMs\` bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (\`bucketKey\`, \`slot\`),
+    KEY \`rate_limit_slots_expires_idx\` (\`expiresAtMs\`)
+  )`,
+      `CREATE TABLE IF NOT EXISTS \`aiProviderQuota\` (
+    \`providerKey\` varchar(96) NOT NULL,
+    \`dayKey\` int NOT NULL,
+    \`requests\` int NOT NULL DEFAULT 0,
+    \`promptTokens\` bigint NOT NULL DEFAULT 0,
+    \`completionTokens\` bigint NOT NULL DEFAULT 0,
+    \`rateLimited\` int NOT NULL DEFAULT 0,
+    \`cooldownUntil\` bigint NOT NULL DEFAULT 0,
+    \`updatedAt\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`providerKey\`, \`dayKey\`)
+  )`
+    ];
+    bucketOf = (policy, identityHash) => createHash("sha256").update(`${policy}:${identityHash}`).digest("hex");
+    DatabaseStore = class _DatabaseStore {
+      /**
+       * @param autoCreate create the tables with `CREATE TABLE IF NOT EXISTS` on first use. Intended for development.
+       *        In production apply drizzle migration 0006 instead (least-privilege DB users have no DDL rights).
+       */
+      constructor(exec, options = {}) {
+        this.exec = exec;
+        this.options = options;
+      }
+      kind = "database";
+      schemaReady = null;
+      async ensureSchema() {
+        if (!this.options.autoCreate) return;
+        this.schemaReady ??= (async () => {
+          for (const ddl of RATE_LIMIT_DDL) await this.exec.run(ddl, []);
+        })().catch((error) => {
+          this.schemaReady = null;
+          throw error;
+        });
+        await this.schemaReady;
+      }
+      /** Window index according to the DATABASE clock (instance clocks never matter). */
+      static cur(windowSec) {
+        return `(UNIX_TIMESTAMP() DIV ${assertSafeInt(windowSec, "windowSec")})`;
+      }
+      static eff(i, windowSec) {
+        return `IF(\`w${i}Start\` = ${_DatabaseStore.cur(windowSec)}, \`w${i}Count\`, 0)`;
+      }
+      async consume(input) {
+        await this.ensureSchema();
+        const { windows } = input;
+        validateWindows(windows);
+        const cost = assertSafeInt(input.cost, "cost");
+        const bucketKey = bucketOf(input.policy, input.identityHash);
+        const maxWindow = Math.max(...windows.map((w2) => w2.windowSec));
+        const expiresExpr = `UNIX_TIMESTAMP() + ${maxWindow + 120}`;
+        const readSql = `SELECT ${windows.map((w2, i) => `${_DatabaseStore.eff(i, w2.windowSec)} AS c${i}`).join(", ")}, UNIX_TIMESTAMP() AS nowSec FROM \`rateLimitCounters\` WHERE \`bucketKey\` = ?`;
+        const evaluate = (row) => {
+          const nowSec = Number(row?.nowSec ?? Math.floor(Date.now() / 1e3));
+          let blockedWindow = null;
+          windows.forEach((w2, i) => {
+            const count = Number(row?.[`c${i}`] ?? 0);
+            if (count >= w2.limit) {
+              const retry = Math.max(1, (Math.floor(nowSec / w2.windowSec) + 1) * w2.windowSec - nowSec);
+              if (!blockedWindow || retry > blockedWindow.retry) blockedWindow = { w: w2, retry };
+            }
+          });
+          if (blockedWindow) {
+            const b = blockedWindow;
+            return { allowed: false, blocked: true, retryAfterSec: b.retry, limit: b.w.limit, remaining: 0, windowName: b.w.name };
+          }
+          return { allowed: true, blocked: false, retryAfterSec: 0, limit: windows[0].limit, remaining: -1 };
+        };
+        if (cost === 0) {
+          const { rows } = await this.exec.run(readSql, [bucketKey]);
+          const outcome = evaluate(rows[0]);
+          return { allowed: outcome.allowed, retryAfterSec: outcome.retryAfterSec, limit: outcome.limit, remaining: outcome.remaining, windowName: outcome.windowName };
+        }
+        const setCounts = windows.map((w2, i) => `\`w${i}Count\` = ${_DatabaseStore.eff(i, w2.windowSec)} + ${cost}`);
+        const setStarts = windows.map((w2, i) => `\`w${i}Start\` = ${_DatabaseStore.cur(w2.windowSec)}`);
+        const conditions = windows.map((w2, i) => `${_DatabaseStore.eff(i, w2.windowSec)} < ${w2.limit}`);
+        const updateSql = `UPDATE \`rateLimitCounters\` SET ${[...setCounts, ...setStarts, `\`expiresAt\` = ${expiresExpr}`].join(", ")} WHERE \`bucketKey\` = ? AND ${conditions.join(" AND ")}`;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const updated = await this.exec.run(updateSql, [bucketKey]);
+          if (updated.affectedRows >= 1) {
+            if (Math.random() < 5e-3) void this.cleanup(100).catch(() => void 0);
+            return { allowed: true, retryAfterSec: 0, limit: windows[0].limit, remaining: -1 };
+          }
+          const { rows } = await this.exec.run(readSql, [bucketKey]);
+          if (rows.length === 0) {
+            await this.exec.run(
+              `INSERT IGNORE INTO \`rateLimitCounters\` (\`bucketKey\`, \`policy\`, \`expiresAt\`) VALUES (?, ?, ${expiresExpr})`,
+              [bucketKey, input.policy.slice(0, 32)]
+            );
+            continue;
+          }
+          const outcome = evaluate(rows[0]);
+          if (outcome.blocked) {
+            return { allowed: false, retryAfterSec: outcome.retryAfterSec, limit: outcome.limit, remaining: 0, windowName: outcome.windowName };
+          }
+        }
+        return { allowed: false, retryAfterSec: 1, limit: windows[0].limit, remaining: 0, windowName: windows[0].name };
+      }
+      async add(input) {
+        await this.ensureSchema();
+        const { windows } = input;
+        validateWindows(windows);
+        const amount = assertSafeInt(Math.ceil(input.amount), "amount");
+        if (amount === 0) return;
+        const bucketKey = bucketOf(input.policy, input.identityHash);
+        const maxWindow = Math.max(...windows.map((w2) => w2.windowSec));
+        const cols = windows.flatMap((_, i) => [`\`w${i}Start\``, `\`w${i}Count\``]);
+        const vals = windows.flatMap((w2) => [_DatabaseStore.cur(w2.windowSec), String(amount)]);
+        const dupCounts = windows.map((w2, i) => `\`w${i}Count\` = ${_DatabaseStore.eff(i, w2.windowSec)} + ${amount}`);
+        const dupStarts = windows.map((w2, i) => `\`w${i}Start\` = ${_DatabaseStore.cur(w2.windowSec)}`);
+        await this.exec.run(
+          `INSERT INTO \`rateLimitCounters\` (\`bucketKey\`, \`policy\`, ${cols.join(", ")}, \`expiresAt\`) VALUES (?, ?, ${vals.join(", ")}, UNIX_TIMESTAMP() + ${maxWindow + 120})
+       ON DUPLICATE KEY UPDATE ${[...dupCounts, ...dupStarts, `\`expiresAt\` = UNIX_TIMESTAMP() + ${maxWindow + 120}`].join(", ")}`,
+          [bucketKey, input.policy.slice(0, 32)]
+        );
+      }
+      async acquireSlot(input) {
+        await this.ensureSchema();
+        const max = assertSafeInt(input.max, "max");
+        const ttlMs = assertSafeInt(input.ttlSec, "ttlSec") * 1e3;
+        const bucketKey = bucketOf(input.policy, input.identityHash);
+        const token = randomUUID();
+        const nowMs = "FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000)";
+        const tryAcquire = async () => {
+          for (let slot = 0; slot < max; slot++) {
+            const r = await this.exec.run(
+              `UPDATE \`rateLimitSlots\` SET \`token\` = ?, \`expiresAtMs\` = ${nowMs} + ${ttlMs} WHERE \`bucketKey\` = ? AND \`slot\` = ? AND \`expiresAtMs\` < ${nowMs}`,
+              [token, bucketKey, slot]
+            );
+            if (r.affectedRows >= 1) return true;
+          }
+          return false;
+        };
+        let acquired = await tryAcquire();
+        if (!acquired) {
+          const rows = Array.from({ length: max }, (_, slot) => `(?, ${slot}, NULL, 0)`).join(", ");
+          const inserted = await this.exec.run(
+            `INSERT IGNORE INTO \`rateLimitSlots\` (\`bucketKey\`, \`slot\`, \`token\`, \`expiresAtMs\`) VALUES ${rows}`,
+            Array.from({ length: max }, () => bucketKey)
+          );
+          if (inserted.affectedRows > 0) acquired = await tryAcquire();
+        }
+        if (!acquired) return NO_LEASE;
+        let released = false;
+        return {
+          acquired: true,
+          release: async () => {
+            if (released) return;
+            released = true;
+            try {
+              await this.exec.run("UPDATE `rateLimitSlots` SET `token` = NULL, `expiresAtMs` = 0 WHERE `bucketKey` = ? AND `token` = ?", [bucketKey, token]);
+            } catch {
+            }
+          }
+        };
+      }
+      /** Deletes expired counters and idle slots. Safe to run at any time and by many instances at once. */
+      async cleanup(limit = 1e3) {
+        const n = Math.max(1, Math.min(1e4, Math.floor(limit)));
+        const counters = await this.exec.run(`DELETE FROM \`rateLimitCounters\` WHERE \`expiresAt\` < UNIX_TIMESTAMP() LIMIT ${n}`, []);
+        const slots = await this.exec.run(`DELETE FROM \`rateLimitSlots\` WHERE \`expiresAtMs\` < FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000) - 3600000 LIMIT ${n}`, []);
+        return { counters: counters.affectedRows, slots: slots.affectedRows };
+      }
+    };
+    MAX_MEM_KEYS = 1e4;
+    MemoryStore = class {
+      kind = "memory";
+      counters = /* @__PURE__ */ new Map();
+      slots = /* @__PURE__ */ new Map();
+      reset() {
+        this.counters.clear();
+        this.slots.clear();
+      }
+      prune(nowSec) {
+        for (const [key, row] of this.counters) if (row.expiresAt <= nowSec) this.counters.delete(key);
+        while (this.counters.size > MAX_MEM_KEYS) {
+          const first = this.counters.keys().next().value;
+          if (first === void 0) break;
+          this.counters.delete(first);
+        }
+      }
+      async consume(input) {
+        validateWindows(input.windows);
+        const { windows } = input;
+        const nowSec = Math.floor(Date.now() / 1e3);
+        if (this.counters.size >= MAX_MEM_KEYS) this.prune(nowSec);
+        const key = `${input.policy}:${input.identityHash}`;
+        const row = this.counters.get(key) ?? { windows: windows.map(() => ({ start: 0, count: 0 })), expiresAt: 0 };
+        const eff = windows.map((w2, i) => {
+          const cur = Math.floor(nowSec / w2.windowSec);
+          const state = row.windows[i];
+          return { cur, count: state && state.start === cur ? state.count : 0 };
+        });
+        let blocked = null;
+        windows.forEach((w2, i) => {
+          if (eff[i].count >= w2.limit) {
+            const retry = Math.max(1, (eff[i].cur + 1) * w2.windowSec - nowSec);
+            if (!blocked || retry > blocked.retry) blocked = { w: w2, retry };
+          }
+        });
+        if (blocked) {
+          const b = blocked;
+          return { allowed: false, retryAfterSec: b.retry, limit: b.w.limit, remaining: 0, windowName: b.w.name };
+        }
+        if (input.cost > 0) {
+          row.windows = windows.map((_, i) => ({ start: eff[i].cur, count: eff[i].count + input.cost }));
+          row.expiresAt = nowSec + Math.max(...windows.map((w2) => w2.windowSec)) + 120;
+          this.counters.set(key, row);
+        }
+        let remaining = Infinity;
+        windows.forEach((w2, i) => {
+          remaining = Math.min(remaining, Math.max(0, w2.limit - eff[i].count - input.cost));
+        });
+        return { allowed: true, retryAfterSec: 0, limit: windows[0].limit, remaining: Number.isFinite(remaining) ? remaining : 0 };
+      }
+      async add(input) {
+        validateWindows(input.windows);
+        const nowSec = Math.floor(Date.now() / 1e3);
+        const key = `${input.policy}:${input.identityHash}`;
+        const row = this.counters.get(key) ?? { windows: input.windows.map(() => ({ start: 0, count: 0 })), expiresAt: 0 };
+        row.windows = input.windows.map((w2, i) => {
+          const cur = Math.floor(nowSec / w2.windowSec);
+          const state = row.windows[i];
+          return { start: cur, count: (state && state.start === cur ? state.count : 0) + Math.ceil(input.amount) };
+        });
+        row.expiresAt = nowSec + Math.max(...input.windows.map((w2) => w2.windowSec)) + 120;
+        this.counters.set(key, row);
+      }
+      async acquireSlot(input) {
+        const key = `${input.policy}:${input.identityHash}`;
+        const nowMs = Date.now();
+        const slots = this.slots.get(key) ?? Array.from({ length: input.max }, () => ({ token: null, expiresAtMs: 0 }));
+        this.slots.set(key, slots);
+        const token = randomUUID();
+        const slot = slots.find((s) => s.expiresAtMs < nowMs);
+        if (!slot) return NO_LEASE;
+        slot.token = token;
+        slot.expiresAtMs = nowMs + input.ttlSec * 1e3;
+        let released = false;
+        return {
+          acquired: true,
+          release: async () => {
+            if (released) return;
+            released = true;
+            const mine = slots.find((s) => s.token === token);
+            if (mine) {
+              mine.token = null;
+              mine.expiresAtMs = 0;
+            }
+          }
+        };
+      }
+    };
+    REDIS_TIMEOUT_MS = 2e3;
+    RedisStore = class {
+      constructor(cfg, fetchImpl = fetch) {
+        this.cfg = cfg;
+        this.fetchImpl = fetchImpl;
+      }
+      kind = "redis";
+      async multi(cmds) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), REDIS_TIMEOUT_MS);
+        try {
+          const res = await this.fetchImpl(`${this.cfg.url}/multi-exec`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${this.cfg.token}`, "Content-Type": "application/json" },
+            body: JSON.stringify(cmds),
+            signal: ctrl.signal
+          });
+          if (!res.ok) throw new Error(`redis http ${res.status}`);
+          const data = await res.json();
+          if (!Array.isArray(data) || data.length !== cmds.length) throw new Error("redis bad response");
+          return data.map((d) => {
+            if (d && d.error) throw new Error(`redis error: ${d.error}`);
+            return d?.result;
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      async consume(input) {
+        validateWindows(input.windows);
+        const nowSec = Date.now() / 1e3;
+        const counts = await Promise.all(
+          input.windows.map(async (win) => {
+            const key = `rl:${input.policy}:${win.name}:${input.identityHash}:${Math.floor(nowSec / win.windowSec)}`;
+            const r = input.cost > 0 ? await this.multi([["INCRBY", key, input.cost], ["EXPIRE", key, win.windowSec, "NX"], ["TTL", key]]) : await this.multi([["GET", key], ["GET", key], ["TTL", key]]);
+            const count = Number(r[0] ?? 0);
+            const ttl = Number(r[2]);
+            if (!Number.isFinite(count)) throw new Error("redis bad count");
+            const before = input.cost > 0 ? count - input.cost : count;
+            return { win, before, count, ttl: Number.isFinite(ttl) && ttl > 0 ? ttl : win.windowSec };
+          })
+        );
+        let denied = null;
+        let remaining = Infinity;
+        let tight = counts[0];
+        for (const c of counts) {
+          const rem = Math.max(0, c.win.limit - c.count);
+          if (rem < remaining) {
+            remaining = rem;
+            tight = c;
+          }
+          if (c.before >= c.win.limit) {
+            const retry = Math.max(1, Math.ceil(c.ttl));
+            if (!denied || retry > denied.retry) denied = { win: c.win, retry };
+          }
+        }
+        if (denied) return { allowed: false, retryAfterSec: denied.retry, limit: denied.win.limit, remaining: 0, windowName: denied.win.name };
+        return { allowed: true, retryAfterSec: 0, limit: tight.win.limit, remaining: Number.isFinite(remaining) ? remaining : 0, windowName: tight.win.name };
+      }
+      async add(input) {
+        validateWindows(input.windows);
+        const nowSec = Date.now() / 1e3;
+        await Promise.all(input.windows.map((win) => {
+          const key = `rl:${input.policy}:${win.name}:${input.identityHash}:${Math.floor(nowSec / win.windowSec)}`;
+          return this.multi([["INCRBY", key, Math.ceil(input.amount)], ["EXPIRE", key, win.windowSec, "NX"]]);
+        }));
+      }
+      async acquireSlot(input) {
+        const key = `rl:conc:${input.policy}:${input.identityHash}`;
+        const decr = async () => {
+          const r2 = await this.multi([["DECR", key]]);
+          if (Number(r2[0]) < 0) await this.multi([["INCR", key]]);
+        };
+        const r = await this.multi([["INCR", key], ["EXPIRE", key, input.ttlSec]]);
+        const count = Number(r[0]);
+        if (!Number.isFinite(count)) throw new Error("redis bad count");
+        if (count > input.max) {
+          await decr().catch(() => void 0);
+          return NO_LEASE;
+        }
+        let released = false;
+        return {
+          acquired: true,
+          release: async () => {
+            if (released) return;
+            released = true;
+            try {
+              await decr();
+            } catch {
+            }
+          }
+        };
+      }
+    };
+  }
+});
+
+// server/security/rateLimit.ts
+import { createHash as createHash2 } from "node:crypto";
+import { isIP } from "node:net";
+function redisConfig() {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ""), token };
+}
+function resolveBackend(env = process.env) {
+  const requested = (env.RATE_LIMIT_BACKEND ?? "").trim().toLowerCase();
+  if (requested === "redis" && env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) return "redis";
+  if (requested === "database") return "database";
+  if (isProduction(env)) return "database";
+  return requested === "memory" || requested === "" ? "memory" : "database";
+}
+function effectivePolicy(name) {
+  const base = POLICIES[name];
+  const windows = base.windows.map((win) => {
+    const raw = process.env[`RATE_LIMIT_${name.toUpperCase()}_${win.name.toUpperCase()}`];
+    const n = raw === void 0 || raw.trim() === "" ? NaN : Number(raw);
+    return Number.isFinite(n) && n > 0 ? { ...win, limit: Math.floor(n) } : win;
+  });
+  return { ...base, windows };
+}
+function __registerSharedSqlExecutor(factory) {
+  sharedExecutorFactory = factory;
+}
+function getStore(fetchImpl) {
+  if (overrideStore) return overrideStore;
+  const backend = resolveBackend();
+  if (backend === "memory") return memoryStore;
+  if (backend === "redis") return new RedisStore(redisConfig(), fetchImpl ?? fetch);
+  if (!databaseStore) {
+    const exec = executorOverride ?? sharedExecutorFactory?.();
+    if (!exec) throw new Error("database rate-limit executor is not configured");
+    const autoCreate = process.env.RATE_LIMIT_AUTO_MIGRATE === "true" || !isProduction() && process.env.RATE_LIMIT_AUTO_MIGRATE !== "false";
+    databaseStore = new DatabaseStore(exec, { autoCreate });
+  }
+  return databaseStore;
+}
+function logBackendFailure(error) {
+  const now = Date.now();
+  if (now - lastBackendLog < 3e4) return;
+  lastBackendLog = now;
+  const code = error?.code ?? (error instanceof Error ? error.name : "unknown");
+  const hint = code === "ER_NO_SUCH_TABLE" ? " (apply drizzle migration 0006 before deploying)" : "";
+  console.error(JSON.stringify({ level: "security", event: "rate_limit_backend_error", backend: resolveBackend(), code, message: String(error?.message ?? error).slice(0, 160) + hint }));
+}
+async function checkRateLimit(opts) {
+  const policy = effectivePolicy(opts.policy);
+  if (disabled()) {
+    const l = policy.windows[0].limit;
+    return { allowed: true, retryAfterSec: 0, limit: l, remaining: l };
+  }
+  try {
+    const store = getStore(opts.fetchImpl);
+    const outcome = await store.consume({ policy: opts.policy, identityHash: hashId(opts.identity), windows: policy.windows, cost: opts.cost ?? 1 });
+    return { ...outcome, reason: outcome.allowed ? void 0 : "limit" };
+  } catch (error) {
+    logBackendFailure(error);
+    if (policy.expensive) return unavailable(policy);
+    return { allowed: true, retryAfterSec: 0, limit: policy.windows[0].limit, remaining: -1 };
+  }
+}
+async function chargeUsage(opts) {
+  if (disabled() || !(opts.amount > 0)) return;
+  const policy = effectivePolicy(opts.policy);
+  try {
+    await getStore(opts.fetchImpl).add({ policy: opts.policy, identityHash: hashId(opts.identity), windows: policy.windows, amount: opts.amount });
+  } catch (error) {
+    logBackendFailure(error);
+  }
+}
+async function acquireConcurrency(opts) {
+  const policy = effectivePolicy(opts.policy);
+  const max = policy.maxConcurrent;
+  if (max === void 0 || disabled()) return { acquired: true, release: async () => void 0 };
+  try {
+    return await getStore(opts.fetchImpl).acquireSlot({ policy: opts.policy, identityHash: hashId(opts.identity), max, ttlSec: CONCURRENCY_TTL_SEC });
+  } catch (error) {
+    logBackendFailure(error);
+    if (policy.expensive) return NO_LEASE2;
+    return { acquired: true, release: async () => void 0 };
+  }
+}
+function firstHeader(h, name) {
+  const v = h[name] ?? h[name.toLowerCase()];
+  const s = Array.isArray(v) ? v[0] : v;
+  if (!s) return void 0;
+  return s.split(",")[0].trim() || void 0;
+}
+function getClientIp(req) {
+  const valid = (s) => s && isIP(s) ? s : void 0;
+  const headers = req.headers ?? {};
+  let ip;
+  if (process.env.VERCEL) {
+    ip = valid(firstHeader(headers, "x-vercel-forwarded-for"));
+  } else if (process.env.TRUST_PROXY === "true") {
+    ip = valid(firstHeader(headers, "x-real-ip"));
+  }
+  ip = ip ?? valid(req.ip) ?? valid(req.socket?.remoteAddress);
+  return ip ?? "unknown";
+}
+function rateLimitHeaders(result) {
+  return {
+    "Retry-After": String(Math.max(1, Math.ceil(result.retryAfterSec))),
+    "RateLimit-Limit": String(result.limit),
+    "RateLimit-Remaining": String(Math.max(0, result.remaining))
+  };
+}
+var MIN, HOUR, DAY, w, POLICIES, CONCURRENCY_TTL_SEC, isProduction, disabled, hashId, memoryStore, overrideStore, databaseStore, executorOverride, sharedExecutorFactory, lastBackendLog, unavailable, NO_LEASE2;
+var init_rateLimit = __esm({
+  "server/security/rateLimit.ts"() {
+    "use strict";
+    init_rateLimitStores();
+    MIN = 60;
+    HOUR = 3600;
+    DAY = 86400;
+    w = (name, limit, windowSec) => ({ name, limit, windowSec });
+    POLICIES = {
+      api: { windows: [w("minute", 120, MIN)], expensive: false },
+      aiChat: { windows: [w("minute", 10, MIN), w("day", 100, DAY)], maxConcurrent: 2, expensive: true },
+      notes: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
+      revision: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
+      quiz: { windows: [w("hour", 15, HOUR), w("burst", 4, MIN)], maxConcurrent: 2, expensive: true },
+      flashcards: { windows: [w("hour", 15, HOUR), w("burst", 4, MIN)], maxConcurrent: 2, expensive: true },
+      research: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
+      urlSummary: { windows: [w("hour", 20, HOUR), w("minute", 5, MIN)], expensive: true },
+      externalSearch: { windows: [w("hour", 60, HOUR), w("minute", 10, MIN)], expensive: true },
+      upload: { windows: [w("hour", 10, HOUR), w("minute", 3, MIN)], expensive: true },
+      askDocument: { windows: [w("hour", 30, HOUR), w("minute", 6, MIN)], maxConcurrent: 2, expensive: true },
+      tts: { windows: [w("minute", 20, MIN)], expensive: true },
+      // These two protect login bootstrapping / failed-auth throttling: failing closed would lock everyone out.
+      auth: { windows: [w("15min", 10, 15 * MIN)], expensive: false },
+      ipUnauthenticated: { windows: [w("minute", 60, MIN)], expensive: false },
+      // Per-user daily AI token budget (units = tokens), charged after each AI call from the provider's usage report.
+      aiTokens: { windows: [w("day", 1e5, DAY)], expensive: true }
+    };
+    CONCURRENCY_TTL_SEC = 120;
+    isProduction = (env = process.env) => env.NODE_ENV === "production" || Boolean(env.VERCEL);
+    disabled = () => process.env.NODE_ENV === "test" && process.env.RATE_LIMIT_DISABLED === "true";
+    hashId = (id) => createHash2("sha256").update(id).digest("hex");
+    memoryStore = new MemoryStore();
+    overrideStore = null;
+    databaseStore = null;
+    executorOverride = null;
+    sharedExecutorFactory = null;
+    lastBackendLog = 0;
+    unavailable = (policy) => ({
+      allowed: false,
+      retryAfterSec: 30,
+      limit: policy.windows[0].limit,
+      remaining: 0,
+      reason: "backend_unavailable"
+    });
+    NO_LEASE2 = { acquired: false, release: async () => void 0 };
+  }
+});
+
+// server/security/sqlExecutor.ts
+function isRetryable(error) {
+  const e = error;
+  return typeof e?.errno === "number" && RETRYABLE_ERRNO.has(e.errno) || e?.code === "ER_LOCK_DEADLOCK" || e?.code === "ER_LOCK_WAIT_TIMEOUT";
+}
+function poolExecutor(getPool, timeoutMs = 2500) {
+  return {
+    async run(sql2, params = []) {
+      let lastError;
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        try {
+          const pool = await getPool();
+          if (!pool) throw new Error("database unavailable");
+          const [result] = await pool.promise().query({ sql: sql2, values: params, timeout: timeoutMs });
+          if (Array.isArray(result)) return { affectedRows: 0, rows: result };
+          return { affectedRows: Number(result.affectedRows ?? 0), rows: [] };
+        } catch (error) {
+          lastError = error;
+          if (!isRetryable(error) || attempt === MAX_ATTEMPTS - 1) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 25 * (attempt + 1)));
+        }
+      }
+      throw lastError;
+    }
+  };
+}
+var RETRYABLE_ERRNO, MAX_ATTEMPTS;
+var init_sqlExecutor = __esm({
+  "server/security/sqlExecutor.ts"() {
+    "use strict";
+    RETRYABLE_ERRNO = /* @__PURE__ */ new Set([1213, 1205, 9007, 8022, 8028]);
+    MAX_ATTEMPTS = 4;
+  }
+});
 
 // server/db.ts
-try {
-  dns.setDefaultResultOrder("ipv4first");
-} catch {
+var db_exports = {};
+__export(db_exports, {
+  DatabaseConfigError: () => DatabaseConfigError,
+  assertOwnedSubject: () => assertOwnedSubject,
+  createCourse: () => createCourse,
+  createStudyPlan: () => createStudyPlan,
+  createStudyPlanItem: () => createStudyPlanItem,
+  createStudySession: () => createStudySession,
+  createSubject: () => createSubject,
+  createTopic: () => createTopic,
+  deleteCourse: () => deleteCourse,
+  deleteStudyPlan: () => deleteStudyPlan,
+  deleteSubject: () => deleteSubject,
+  deleteTopic: () => deleteTopic,
+  ensureProfile: () => ensureProfile,
+  getDashboardData: () => getDashboardData,
+  getDb: () => getDb,
+  getMysqlPool: () => getMysqlPool,
+  getSubjectActivities: () => getSubjectActivities,
+  getUserByOpenId: () => getUserByOpenId,
+  listCourses: () => listCourses,
+  listStudyPlans: () => listStudyPlans,
+  listSubjects: () => listSubjects,
+  listTopics: () => listTopics,
+  recordActiveStudyTime: () => recordActiveStudyTime,
+  resolveDatabaseConfig: () => resolveDatabaseConfig,
+  sharedSqlExecutor: () => sharedSqlExecutor,
+  toggleStudyPlanItem: () => toggleStudyPlanItem,
+  updateCourse: () => updateCourse,
+  updateProfile: () => updateProfile,
+  updateStudyPlan: () => updateStudyPlan,
+  updateStudyPlanItem: () => updateStudyPlanItem,
+  updateStudySession: () => updateStudySession,
+  updateSubject: () => updateSubject,
+  updateTopic: () => updateTopic,
+  upsertUser: () => upsertUser,
+  withTimeout: () => withTimeout
+});
+import { and, asc, desc, eq, gte, lte } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql2";
+import mysql from "mysql2";
+import dns from "node:dns";
+async function getMysqlPool() {
+  await getDb();
+  return _pool;
 }
-var _db = null;
-var DatabaseConfigError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "DatabaseConfigError";
-  }
-};
 function resolveDatabaseConfig(env = process.env) {
   const raw = (env.DATABASE_URL ?? "").trim();
   if (!raw) throw new DatabaseConfigError("The database is not configured.");
@@ -630,6 +1157,7 @@ async function getDb() {
         // Bounded wait queue: when the pool is saturated callers get a controlled error instead of waiting forever.
         queueLimit: 50
       });
+      _pool = pool;
       _db = drizzle(pool);
     } catch (error) {
       console.warn("[Database] Failed to initialise connection:", redactString(error instanceof Error ? error.message : String(error)));
@@ -964,6 +1492,170 @@ async function getSubjectActivities(userId, subjectId) {
     sessionCount: sessionList.length
   };
 }
+var _db, _pool, sharedSqlExecutor, DatabaseConfigError;
+var init_db = __esm({
+  "server/db.ts"() {
+    "use strict";
+    init_schema();
+    init_env();
+    init_errors();
+    init_rateLimit();
+    init_sqlExecutor();
+    try {
+      dns.setDefaultResultOrder("ipv4first");
+    } catch {
+    }
+    _db = null;
+    _pool = null;
+    sharedSqlExecutor = poolExecutor(getMysqlPool);
+    __registerSharedSqlExecutor(() => sharedSqlExecutor);
+    DatabaseConfigError = class extends Error {
+      constructor(message) {
+        super(message);
+        this.name = "DatabaseConfigError";
+      }
+    };
+  }
+});
+
+// server/_core/index.ts
+import "dotenv/config";
+import { createServer } from "http";
+import net2 from "net";
+
+// server/_core/vite.ts
+import express from "express";
+import fs from "fs";
+import { nanoid } from "nanoid";
+import path2 from "path";
+import { createServer as createViteServer } from "vite";
+
+// vite.config.ts
+import { jsxLocPlugin } from "@builder.io/vite-plugin-jsx-loc";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import path from "node:path";
+import { defineConfig } from "vite";
+var PROJECT_ROOT = import.meta.dirname;
+var LOG_DIR = path.join(PROJECT_ROOT, ".manus-logs");
+var MAX_LOG_SIZE_BYTES = 1 * 1024 * 1024;
+var TRIM_TARGET_BYTES = Math.floor(MAX_LOG_SIZE_BYTES * 0.6);
+var plugins = [react(), tailwindcss(), jsxLocPlugin()];
+var vite_config_default = defineConfig({
+  plugins,
+  resolve: {
+    alias: {
+      "@": path.resolve(import.meta.dirname, "client", "src"),
+      "@shared": path.resolve(import.meta.dirname, "shared"),
+      "@assets": path.resolve(import.meta.dirname, "attached_assets")
+    }
+  },
+  envDir: path.resolve(import.meta.dirname),
+  envPrefix: ["VITE_", "SUPABASE_"],
+  root: path.resolve(import.meta.dirname, "client"),
+  publicDir: path.resolve(import.meta.dirname, "client", "public"),
+  build: {
+    outDir: path.resolve(import.meta.dirname, "dist/public"),
+    emptyOutDir: true
+  },
+  server: {
+    host: true,
+    allowedHosts: [
+      ".trycloudflare.com",
+      ".manuspre.computer",
+      ".manus.computer",
+      ".manus-asia.computer",
+      ".manuscomputer.ai",
+      ".manusvm.computer",
+      "localhost",
+      "127.0.0.1"
+    ],
+    fs: {
+      strict: true,
+      deny: ["**/.*"]
+    }
+  }
+});
+
+// server/_core/vite.ts
+async function setupVite(app2, server) {
+  const serverOptions = {
+    middlewareMode: true,
+    hmr: { server },
+    allowedHosts: true
+  };
+  const vite = await createViteServer({
+    ...vite_config_default,
+    configFile: false,
+    server: serverOptions,
+    appType: "custom"
+  });
+  app2.use(vite.middlewares);
+  app2.use("*", async (req, res, next) => {
+    const url = req.originalUrl;
+    try {
+      const clientTemplate = path2.resolve(
+        import.meta.dirname,
+        "../..",
+        "client",
+        "index.html"
+      );
+      let template = await fs.promises.readFile(clientTemplate, "utf-8");
+      template = template.replace(
+        `src="/src/main.tsx"`,
+        `src="/src/main.tsx?v=${nanoid()}"`
+      );
+      const page = await vite.transformIndexHtml(url, template);
+      res.status(200).set({ "Content-Type": "text/html" }).end(page);
+    } catch (e) {
+      vite.ssrFixStacktrace(e);
+      next(e);
+    }
+  });
+}
+function serveStatic(app2) {
+  const distPath = process.env.NODE_ENV === "development" ? path2.resolve(import.meta.dirname, "../..", "dist", "public") : path2.resolve(import.meta.dirname, "public");
+  if (!fs.existsSync(distPath)) {
+    console.error(
+      `Could not find the build directory: ${distPath}, make sure to build the client first`
+    );
+  }
+  app2.use(express.static(distPath));
+  app2.use("*", (_req, res) => {
+    res.sendFile(path2.resolve(distPath, "index.html"));
+  });
+}
+
+// server/app.ts
+import express2 from "express";
+import { z as z4 } from "zod";
+import { createExpressMiddleware } from "@trpc/server/adapters/express";
+
+// shared/const.ts
+var COOKIE_NAME = "app_session_id";
+var ONE_YEAR_MS = 1e3 * 60 * 60 * 24 * 365;
+var AXIOS_TIMEOUT_MS = 3e4;
+var UNAUTHED_ERR_MSG = "Please login (10001)";
+var NOT_ADMIN_ERR_MSG = "You do not have required permission (10002)";
+var OAUTH_STATE_COOKIE = "__Host-oauth_state";
+var decodeOAuthState = (state) => {
+  let decoded;
+  try {
+    decoded = atob(state);
+  } catch {
+    return { redirectUri: "" };
+  }
+  try {
+    const parsed = JSON.parse(decoded);
+    if (parsed && typeof parsed.redirectUri === "string") return parsed;
+  } catch {
+  }
+  return { redirectUri: decoded };
+};
+
+// server/_core/oauth.ts
+init_db();
+import { parse as parseCookieHeader2 } from "cookie";
 
 // server/_core/cookies.ts
 function isSecureRequest(req) {
@@ -994,6 +1686,8 @@ var HttpError = class extends Error {
 var ForbiddenError = (msg) => new HttpError(403, msg);
 
 // server/_core/sdk.ts
+init_db();
+init_env();
 import axios from "axios";
 import { parse as parseCookieHeader } from "cookie";
 import { SignJWT, jwtVerify } from "jose";
@@ -1293,243 +1987,10 @@ import fs3 from "node:fs";
 import path4 from "node:path";
 
 // server/_core/context.ts
+init_db();
+init_errors();
+init_rateLimit();
 import { createClient } from "@supabase/supabase-js";
-
-// server/security/rateLimit.ts
-import { createHash } from "node:crypto";
-import { isIP } from "node:net";
-var MIN = 60;
-var HOUR = 3600;
-var DAY = 86400;
-var w = (name, limit, windowSec) => ({ name, limit, windowSec });
-var POLICIES = {
-  api: { windows: [w("minute", 120, MIN)], expensive: false },
-  aiChat: { windows: [w("minute", 10, MIN), w("day", 100, DAY)], maxConcurrent: 2, expensive: true },
-  notes: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
-  revision: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
-  quiz: { windows: [w("hour", 15, HOUR), w("burst", 4, MIN)], maxConcurrent: 2, expensive: true },
-  flashcards: { windows: [w("hour", 15, HOUR), w("burst", 4, MIN)], maxConcurrent: 2, expensive: true },
-  research: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
-  urlSummary: { windows: [w("hour", 20, HOUR), w("minute", 5, MIN)], expensive: true },
-  externalSearch: { windows: [w("hour", 60, HOUR), w("minute", 10, MIN)], expensive: true },
-  upload: { windows: [w("hour", 10, HOUR), w("minute", 3, MIN)], expensive: true },
-  askDocument: { windows: [w("hour", 30, HOUR), w("minute", 6, MIN)], maxConcurrent: 2, expensive: true },
-  tts: { windows: [w("minute", 20, MIN)], expensive: true },
-  auth: { windows: [w("15min", 10, 15 * MIN)], expensive: true },
-  ipUnauthenticated: { windows: [w("minute", 60, MIN)], expensive: true }
-};
-var REDIS_TIMEOUT_MS = 2e3;
-var CONCURRENCY_TTL_SEC = 120;
-var MAX_MEM_KEYS = 1e4;
-function redisConfig() {
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) return null;
-  return { url: url.replace(/\/+$/, ""), token };
-}
-var failClosed = () => process.env.RATE_LIMIT_FAIL_CLOSED === "true";
-var disabled = () => process.env.NODE_ENV === "test" && process.env.RATE_LIMIT_DISABLED === "true";
-function effectivePolicy(name) {
-  const base = POLICIES[name];
-  const windows = base.windows.map((win) => {
-    const raw = process.env[`RATE_LIMIT_${name.toUpperCase()}_${win.name.toUpperCase()}`];
-    const n = raw === void 0 || raw.trim() === "" ? NaN : Number(raw);
-    return Number.isFinite(n) && n > 0 ? { ...win, limit: Math.floor(n) } : win;
-  });
-  return { ...base, windows };
-}
-var hashId = (id) => createHash("sha256").update(id).digest("hex");
-var memCounters = /* @__PURE__ */ new Map();
-function memPrune(now) {
-  for (const [k, v] of memCounters) if (v.expiresAt <= now) memCounters.delete(k);
-  while (memCounters.size > MAX_MEM_KEYS) {
-    const first = memCounters.keys().next().value;
-    if (first === void 0) break;
-    memCounters.delete(first);
-  }
-}
-function memIncr(key, ttlSec, now, refresh = false) {
-  if (memCounters.size >= MAX_MEM_KEYS) memPrune(now);
-  let e = memCounters.get(key);
-  if (!e || e.expiresAt <= now) {
-    e = { count: 0, expiresAt: now + ttlSec * 1e3 };
-  } else if (refresh) e.expiresAt = now + ttlSec * 1e3;
-  e.count += 1;
-  memCounters.set(key, e);
-  return { count: e.count, ttl: Math.max(1, Math.ceil((e.expiresAt - now) / 1e3)) };
-}
-async function redisMulti(cfg, cmds, fetchImpl) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REDIS_TIMEOUT_MS);
-  try {
-    const res = await fetchImpl(`${cfg.url}/multi-exec`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(cmds),
-      signal: ctrl.signal
-    });
-    if (!res.ok) throw new Error(`redis http ${res.status}`);
-    const data = await res.json();
-    if (!Array.isArray(data) || data.length !== cmds.length) throw new Error("redis bad response");
-    return data.map((d) => {
-      if (d && d.error) throw new Error(`redis error: ${d.error}`);
-      return d?.result;
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-function evaluate(policy, counts) {
-  let denied = null;
-  let maxRetry = 0;
-  let remaining = Infinity;
-  let tight = counts[0];
-  for (const c of counts) {
-    const rem = Math.max(0, c.win.limit - c.count);
-    if (rem < remaining) {
-      remaining = rem;
-      tight = c;
-    }
-    if (c.count > c.win.limit) {
-      const retry = Math.max(1, Math.ceil(c.ttl));
-      maxRetry = Math.max(maxRetry, retry);
-      if (!denied || retry > denied.retry) denied = { win: c.win, retry };
-    }
-  }
-  if (denied) {
-    return { allowed: false, retryAfterSec: maxRetry, limit: denied.win.limit, remaining: 0, windowName: denied.win.name, reason: "limit" };
-  }
-  return { allowed: true, retryAfterSec: 0, limit: tight.win.limit, remaining: Number.isFinite(remaining) ? remaining : 0, windowName: tight.win.name };
-}
-async function checkRateLimit(opts) {
-  const policy = effectivePolicy(opts.policy);
-  if (disabled()) {
-    const l = policy.windows[0].limit;
-    return { allowed: true, retryAfterSec: 0, limit: l, remaining: l };
-  }
-  const idHash = hashId(opts.identity);
-  const nowMs = Date.now();
-  const nowSec = nowMs / 1e3;
-  const keyed = policy.windows.map((win) => ({
-    win,
-    key: `rl:${opts.policy}:${win.name}:${idHash}:${Math.floor(nowSec / win.windowSec)}`
-  }));
-  const cfg = redisConfig();
-  if (cfg) {
-    const f = opts.fetchImpl ?? fetch;
-    try {
-      const counts2 = await Promise.all(
-        keyed.map(async ({ win, key }) => {
-          const r = await redisMulti(cfg, [["INCR", key], ["EXPIRE", key, win.windowSec, "NX"], ["TTL", key]], f);
-          const count = Number(r[0]);
-          const ttl = Number(r[2]);
-          if (!Number.isFinite(count)) throw new Error("redis bad count");
-          return { win, count, ttl: Number.isFinite(ttl) && ttl > 0 ? ttl : win.windowSec };
-        })
-      );
-      return evaluate(policy, counts2);
-    } catch {
-      if (failClosed() && policy.expensive) {
-        return { allowed: false, retryAfterSec: 30, limit: policy.windows[0].limit, remaining: 0, reason: "backend_unavailable" };
-      }
-    }
-  }
-  const counts = keyed.map(({ win, key }) => {
-    const { count, ttl } = memIncr(key, win.windowSec, nowMs);
-    return { win, count, ttl };
-  });
-  return evaluate(policy, counts);
-}
-async function acquireConcurrency(opts) {
-  const policy = effectivePolicy(opts.policy);
-  const max = policy.maxConcurrent;
-  const noop = { acquired: true, release: async () => {
-  } };
-  if (max === void 0 || disabled()) return noop;
-  const key = `rl:conc:${opts.policy}:${hashId(opts.identity)}`;
-  const cfg = redisConfig();
-  const memAcquire = () => {
-    const nowMs = Date.now();
-    const { count } = memIncr(key, CONCURRENCY_TTL_SEC, nowMs, true);
-    const dec = () => {
-      const e = memCounters.get(key);
-      if (!e) return;
-      e.count = Math.max(0, e.count - 1);
-      if (e.count === 0) memCounters.delete(key);
-    };
-    if (count > max) {
-      dec();
-      return { acquired: false, release: async () => {
-      } };
-    }
-    let released = false;
-    return { acquired: true, release: async () => {
-      if (released) return;
-      released = true;
-      dec();
-    } };
-  };
-  if (!cfg) return memAcquire();
-  const f = opts.fetchImpl ?? fetch;
-  const decr = async () => {
-    const r = await redisMulti(cfg, [["DECR", key]], f);
-    if (Number(r[0]) < 0) await redisMulti(cfg, [["INCR", key]], f);
-  };
-  try {
-    const r = await redisMulti(cfg, [["INCR", key], ["EXPIRE", key, CONCURRENCY_TTL_SEC]], f);
-    const count = Number(r[0]);
-    if (!Number.isFinite(count)) throw new Error("redis bad count");
-    if (count > max) {
-      await decr().catch(() => {
-      });
-      return { acquired: false, release: async () => {
-      } };
-    }
-    let released = false;
-    return {
-      acquired: true,
-      release: async () => {
-        if (released) return;
-        released = true;
-        try {
-          await decr();
-        } catch {
-        }
-      }
-    };
-  } catch {
-    if (failClosed() && policy.expensive) return { acquired: false, release: async () => {
-    } };
-    return memAcquire();
-  }
-}
-function firstHeader(h, name) {
-  const v = h[name] ?? h[name.toLowerCase()];
-  const s = Array.isArray(v) ? v[0] : v;
-  if (!s) return void 0;
-  return s.split(",")[0].trim() || void 0;
-}
-function getClientIp(req) {
-  const valid = (s) => s && isIP(s) ? s : void 0;
-  const headers = req.headers ?? {};
-  let ip;
-  if (process.env.VERCEL) {
-    ip = valid(firstHeader(headers, "x-vercel-forwarded-for"));
-  } else if (process.env.TRUST_PROXY === "true") {
-    ip = valid(firstHeader(headers, "x-real-ip"));
-  }
-  ip = ip ?? valid(req.ip) ?? valid(req.socket?.remoteAddress);
-  return ip ?? "unknown";
-}
-function rateLimitHeaders(result) {
-  return {
-    "Retry-After": String(Math.max(1, Math.ceil(result.retryAfterSec))),
-    "RateLimit-Limit": String(result.limit),
-    "RateLimit-Remaining": String(Math.max(0, result.remaining))
-  };
-}
-
-// server/_core/context.ts
 if (typeof globalThis.WebSocket === "undefined") {
   class NodeWebSocketStub {
     static CONNECTING = 0;
@@ -1675,7 +2136,11 @@ async function createContext(opts) {
   };
 }
 
+// server/_core/storageProxy.ts
+init_errors();
+
 // server/storage.ts
+init_env();
 import fs2 from "node:fs";
 import path3 from "node:path";
 import os from "node:os";
@@ -1859,11 +2324,150 @@ import { TRPCError as TRPCError3 } from "@trpc/server";
 import { z as z3 } from "zod";
 
 // server/chatService.ts
+init_schema();
 import { and as and2, asc as asc2, desc as desc2, eq as eq2, sql } from "drizzle-orm";
 
 // server/_core/llm.ts
+init_env();
 import fs4 from "node:fs";
 import path5 from "node:path";
+
+// server/security/requestContext.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var storage = new AsyncLocalStorage();
+function runWithUser(userId, fn) {
+  return storage.run({ userId }, fn);
+}
+function currentUserId() {
+  return storage.getStore()?.userId ?? null;
+}
+
+// server/_core/llm.ts
+init_rateLimit();
+
+// server/security/providerQuota.ts
+init_rateLimitStores();
+var DAY_KEY = "CAST(DATE_FORMAT(UTC_TIMESTAMP(), '%Y%m%d') AS UNSIGNED)";
+var YESTERDAY_KEY = "CAST(DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 1 DAY, '%Y%m%d') AS UNSIGNED)";
+var CACHE_TTL_MS = 2e4;
+var executorOverride2 = null;
+var schemaReady = null;
+var cache = { at: 0, cooldowns: /* @__PURE__ */ new Map() };
+var isProduction2 = () => process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
+async function executor() {
+  if (executorOverride2) return executorOverride2;
+  if (process.env.AI_PROVIDER_TRACKING === "false") return null;
+  if (!process.env.DATABASE_URL || process.env.NODE_ENV === "test") return null;
+  const { sharedSqlExecutor: sharedSqlExecutor2 } = await Promise.resolve().then(() => (init_db(), db_exports));
+  return sharedSqlExecutor2;
+}
+async function ready(exec) {
+  const autoCreate = process.env.RATE_LIMIT_AUTO_MIGRATE === "true" || !isProduction2() && process.env.RATE_LIMIT_AUTO_MIGRATE !== "false";
+  if (!autoCreate) return;
+  schemaReady ??= (async () => {
+    for (const ddl of RATE_LIMIT_DDL) await exec.run(ddl, []);
+  })().catch((error) => {
+    schemaReady = null;
+    throw error;
+  });
+  await schemaReady;
+}
+function providerKeyFor(candidate) {
+  const provider = candidate.name.split(/[\s(]/)[0].toLowerCase() || "unknown";
+  return `${provider}:${candidate.model}`.slice(0, 96);
+}
+function parseRetryAfterSeconds(header, now = Date.now()) {
+  let seconds = 60;
+  if (header) {
+    const n = Number(header);
+    if (Number.isFinite(n)) seconds = n;
+    else {
+      const date = Date.parse(header);
+      if (Number.isFinite(date)) seconds = Math.ceil((date - now) / 1e3);
+    }
+  }
+  return Math.min(6 * 3600, Math.max(10, Math.ceil(seconds)));
+}
+async function trackProviderUsage(input) {
+  try {
+    const exec = await executor();
+    if (!exec) return;
+    await ready(exec);
+    const p = Math.max(0, Math.floor(input.promptTokens || 0));
+    const c = Math.max(0, Math.floor(input.completionTokens || 0));
+    await exec.run(
+      `INSERT INTO \`aiProviderQuota\` (\`providerKey\`, \`dayKey\`, \`requests\`, \`promptTokens\`, \`completionTokens\`) VALUES (?, ${DAY_KEY}, 1, ${p}, ${c})
+       ON DUPLICATE KEY UPDATE \`requests\` = \`requests\` + 1, \`promptTokens\` = \`promptTokens\` + ${p}, \`completionTokens\` = \`completionTokens\` + ${c}`,
+      [input.providerKey.slice(0, 96)]
+    );
+  } catch (error) {
+    console.warn("[ProviderQuota] usage tracking failed:", error?.message?.slice(0, 120));
+  }
+}
+async function markProviderLimited(providerKey, retryAfterSec) {
+  const cooldown = Math.min(6 * 3600, Math.max(10, Math.ceil(retryAfterSec)));
+  cache.cooldowns.set(providerKey, Date.now() + cooldown * 1e3);
+  try {
+    const exec = await executor();
+    if (!exec) return;
+    await ready(exec);
+    await exec.run(
+      `INSERT INTO \`aiProviderQuota\` (\`providerKey\`, \`dayKey\`, \`rateLimited\`, \`cooldownUntil\`) VALUES (?, ${DAY_KEY}, 1, UNIX_TIMESTAMP() + ${cooldown})
+       ON DUPLICATE KEY UPDATE \`rateLimited\` = \`rateLimited\` + 1, \`cooldownUntil\` = GREATEST(\`cooldownUntil\`, UNIX_TIMESTAMP() + ${cooldown})`,
+      [providerKey.slice(0, 96)]
+    );
+  } catch (error) {
+    console.warn("[ProviderQuota] cooldown write failed:", error?.message?.slice(0, 120));
+  }
+}
+async function refreshCooldowns(exec) {
+  const { rows } = await exec.run(
+    `SELECT \`providerKey\`, MAX(\`cooldownUntil\`) AS cu FROM \`aiProviderQuota\` WHERE \`dayKey\` >= ${YESTERDAY_KEY} AND \`cooldownUntil\` > UNIX_TIMESTAMP() GROUP BY \`providerKey\``,
+    []
+  );
+  const map = /* @__PURE__ */ new Map();
+  for (const row of rows) map.set(String(row.providerKey), Number(row.cu) * 1e3);
+  for (const [key, until] of cache.cooldowns) if (until > (map.get(key) ?? 0) && until > Date.now()) map.set(key, until);
+  cache = { at: Date.now(), cooldowns: map };
+}
+async function isProviderCoolingDown(providerKey) {
+  try {
+    if (Date.now() - cache.at > CACHE_TTL_MS) {
+      const exec = await executor();
+      if (exec) {
+        await ready(exec);
+        await refreshCooldowns(exec);
+      } else {
+        cache.at = Date.now();
+      }
+    }
+  } catch {
+    cache.at = Date.now() - CACHE_TTL_MS + 5e3;
+  }
+  return (cache.cooldowns.get(providerKey) ?? 0) > Date.now();
+}
+async function getProviderQuotaSummary(days = 1) {
+  const exec = await executor();
+  if (!exec) return [];
+  await ready(exec);
+  const span = Math.max(1, Math.min(31, Math.floor(days)));
+  const { rows } = await exec.run(
+    `SELECT \`providerKey\`, \`dayKey\`, \`requests\`, \`promptTokens\`, \`completionTokens\`, \`rateLimited\`, \`cooldownUntil\` FROM \`aiProviderQuota\`
+     WHERE \`dayKey\` >= CAST(DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL ${span - 1} DAY, '%Y%m%d') AS UNSIGNED) ORDER BY \`dayKey\` DESC, \`requests\` DESC LIMIT 200`,
+    []
+  );
+  return rows.map((r) => ({
+    providerKey: String(r.providerKey),
+    dayKey: Number(r.dayKey),
+    requests: Number(r.requests),
+    promptTokens: Number(r.promptTokens),
+    completionTokens: Number(r.completionTokens),
+    rateLimited: Number(r.rateLimited),
+    cooldownUntil: Number(r.cooldownUntil)
+  }));
+}
+
+// server/_core/llm.ts
 var ensureArray = (value) => Array.isArray(value) ? value : [value];
 var normalizeContentPart = (part) => {
   if (typeof part === "string") {
@@ -1989,6 +2593,9 @@ var fetchWithBackoff = async (url, init, retryProviderErrors = true) => {
       const retryAfterMs = parseRetryAfter(
         response.headers.get("retry-after")
       );
+      if (response.status === 429 && (retryAfterMs ?? 0) > 5e3) {
+        return response;
+      }
       try {
         await response.body?.cancel();
       } catch {
@@ -2127,7 +2734,7 @@ async function withCustomGpuLock(fn) {
 var llmResponseCache = /* @__PURE__ */ new Map();
 var zeroGpuQuotaExhaustedUntil = 0;
 var llmUsageTally = /* @__PURE__ */ new Map();
-function recordLLMUsage(candidate, data, response) {
+function recordLLMUsageLocal(candidate, data, response) {
   try {
     const usage = data.usage;
     const keyIdx = ENV.groqApiKeys.indexOf(candidate.key);
@@ -2144,6 +2751,24 @@ function recordLLMUsage(candidate, data, response) {
     console.log(
       `[LLM usage] ${tallyKey} | prompt=${usage?.prompt_tokens ?? "?"} completion=${usage?.completion_tokens ?? "?"} total=${usage?.total_tokens ?? "?"}` + (remTokens || remReqs ? ` | provider-remaining: tokens/min=${remTokens ?? "?"} requests/day=${remReqs ?? "?"}` : "") + ` | running total: ${prev.calls} calls, ${prev.promptTokens + prev.completionTokens} tokens`
     );
+  } catch {
+  }
+}
+async function recordLLMUsage(candidate, data, response) {
+  recordLLMUsageLocal(candidate, data, response);
+  try {
+    const usage = data.usage;
+    const prompt = usage?.prompt_tokens ?? 0;
+    const completion = usage?.completion_tokens ?? 0;
+    const total = usage?.total_tokens ?? prompt + completion;
+    const userId = currentUserId();
+    await Promise.race([
+      Promise.all([
+        trackProviderUsage({ providerKey: providerKeyFor(candidate), promptTokens: prompt, completionTokens: completion }),
+        userId && total > 0 ? chargeUsage({ policy: "aiTokens", identity: `u:${userId}`, amount: total }) : Promise.resolve()
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 3e3))
+    ]);
   } catch {
   }
 }
@@ -2177,7 +2802,7 @@ function setCachedLLMResult(key, result) {
   });
 }
 async function callGradioZeroGpuSpace(rawUrl, messages2, maxTokens, temperature) {
-  if (Date.now() < zeroGpuQuotaExhaustedUntil) {
+  if (Date.now() < zeroGpuQuotaExhaustedUntil || await isProviderCoolingDown("hf-zerogpu")) {
     return null;
   }
   const baseUrl = rawUrl.replace(/\/v1\/chat\/completions$/, "").replace(/\/$/, "");
@@ -2212,6 +2837,7 @@ async function callGradioZeroGpuSpace(rawUrl, messages2, maxTokens, temperature)
     if (sseText.includes("event: error") || sseText.toLowerCase().includes("exceeded your gpu quota")) {
       console.warn("[Custom ZeroGPU Model] Daily GPU quota reached \u2014 switching directly to Layer 2 (Groq/Gemini) for 30 mins.");
       zeroGpuQuotaExhaustedUntil = Date.now() + 30 * 60 * 1e3;
+      await markProviderLimited("hf-zerogpu", 30 * 60);
       return null;
     }
     const lines = sseText.split("\n");
@@ -2221,6 +2847,7 @@ async function callGradioZeroGpuSpace(rawUrl, messages2, maxTokens, temperature)
         const replyText = Array.isArray(dataArr) && typeof dataArr[0] === "string" ? dataArr[0] : "";
         if (replyText) {
           console.log(`[Custom ZeroGPU Model] Answered via ${baseUrl} (${replyText.length} chars)`);
+          await trackProviderUsage({ providerKey: "hf-zerogpu", promptTokens: 0, completionTokens: 0 });
           return {
             id: `hf-zerogpu-${Date.now()}`,
             created: Math.floor(Date.now() / 1e3),
@@ -2301,7 +2928,11 @@ async function invokeLLM(params) {
   if (cachedHit) {
     return cachedHit;
   }
-  const candidates = getProviderCandidates(model, isStructuredJson);
+  const allCandidates = getProviderCandidates(model, isStructuredJson);
+  const available = [];
+  const cooling = [];
+  for (const c of allCandidates) (await isProviderCoolingDown(providerKeyFor(c)) ? cooling : available).push(c);
+  const candidates = [...available, ...cooling];
   let lastError = "LLM invoke failed";
   for (const candidate of candidates) {
     const requestPayload = {
@@ -2365,7 +2996,7 @@ async function invokeLLM(params) {
       const response = candidate.model.includes("StudentGPT") ? await withCustomGpuLock(doFetch) : await doFetch();
       if (response.ok) {
         const data = await response.json();
-        recordLLMUsage(candidate, data, response);
+        await recordLLMUsage(candidate, data, response);
         if (data && Array.isArray(data.choices) && data.choices.length > 0 && data.choices[0]?.message) {
           if (typeof data.choices[0].message.content === "string") {
             data.choices[0].message.content = data.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/<thought>[\s\S]*?<\/thought>/gi, "").trim();
@@ -2385,6 +3016,9 @@ async function invokeLLM(params) {
         console.warn(`Provider ${candidate.name} returned response without valid choices array.`);
       }
       const errorText = await response.text();
+      if (response.status === 429) {
+        await markProviderLimited(providerKeyFor(candidate), parseRetryAfterSeconds(response.headers.get("retry-after")));
+      }
       lastError = `[${candidate.name}] failed: ${response.status} ${response.statusText} \u2013 ${errorText}`;
       console.warn(`Provider ${candidate.name} failed with ${response.status}; trying next provider candidate...`);
     } catch (err) {
@@ -2806,6 +3440,7 @@ function safeParseJSON(raw, fallback) {
 }
 
 // server/chatService.ts
+init_db();
 var MONTHLY_CHAT_LIMIT = 1e6;
 function requireDatabase(database3) {
   if (!database3) throw new Error("The database connection is not available.");
@@ -2941,6 +3576,9 @@ async function availableChatModels() {
 }
 
 // server/documentService.ts
+init_schema();
+init_env();
+init_db();
 import crypto3 from "node:crypto";
 import zlib from "node:zlib";
 import { and as and3, desc as desc3, eq as eq3 } from "drizzle-orm";
@@ -3463,7 +4101,9 @@ async function getPrivateDocumentDownload(userId, documentId) {
 }
 
 // server/learningArtifactsService.ts
+init_schema();
 import { and as and4, asc as asc3, eq as eq4 } from "drizzle-orm";
+init_db();
 function dbOrThrow(db) {
   if (!db) throw new Error("The database connection is not available.");
   return db;
@@ -3675,9 +4315,12 @@ async function listFlashcardReviewHistory(userId) {
 }
 
 // server/researchService.ts
+init_schema();
 import { and as and5, desc as desc4, eq as eq5 } from "drizzle-orm";
+init_db();
 
 // server/serpapiService.ts
+init_env();
 function isSerpNoResultsError(error) {
   return typeof error === "string" && /hasn't returned any results|no results/i.test(error);
 }
@@ -3766,6 +4409,7 @@ async function searchCommunityPerspectives(rawQuery) {
 }
 
 // server/youtubeService.ts
+init_env();
 function normalizedTerms(query) {
   return query.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter((term) => term.length > 2).slice(0, 10);
 }
@@ -4111,6 +4755,7 @@ async function safeFetch(rawUrl, opts = {}) {
 }
 
 // server/researchService.ts
+init_errors();
 function database(value) {
   if (!value) throw new Error("The database connection is not available.");
   return value;
@@ -4663,7 +5308,9 @@ ${cleanText.slice(0, 7e3)}
 }
 
 // server/notesService.ts
+init_schema();
 import { and as and6, asc as asc4, desc as desc5, eq as eq6, like } from "drizzle-orm";
+init_db();
 function database2(value) {
   if (!value) throw new Error("The database connection is not available.");
   return value;
@@ -5175,6 +5822,8 @@ async function listRevisionGuides(userId, subjectId) {
 }
 async function deleteRevisionGuide(userId, revisionId) {
   const db = database2(await getDb());
+  const owned = await db.select({ id: revisionGuides.id }).from(revisionGuides).where(and6(eq6(revisionGuides.id, revisionId), eq6(revisionGuides.userId, userId))).limit(1);
+  if (!owned[0]) throw new Error("Revision guide not found.");
   await db.delete(revisionGuides).where(and6(eq6(revisionGuides.id, revisionId), eq6(revisionGuides.userId, userId)));
   return { success: true };
 }
@@ -5262,10 +5911,14 @@ async function deleteStudyNote(userId, noteId) {
   return { success: true };
 }
 
+// server/routers.ts
+init_errors();
+
 // server/_core/systemRouter.ts
 import { z } from "zod";
 
 // server/_core/notification.ts
+init_env();
 import { TRPCError } from "@trpc/server";
 var TITLE_MAX_LENGTH = 1200;
 var CONTENT_MAX_LENGTH = 2e4;
@@ -5348,13 +6001,25 @@ async function notifyOwner(payload) {
 }
 
 // server/_core/trpc.ts
+init_errors();
 import { initTRPC, TRPCError as TRPCError2 } from "@trpc/server";
 import superjson from "superjson";
 
 // server/security/enforce.ts
+init_errors();
+init_rateLimit();
 var RATE_LIMIT_MESSAGE = "Too many requests. Please wait a moment and try again.";
+var TOKEN_BUDGET_MESSAGE = "You have reached today's AI usage budget. It resets within 24 hours.";
+var AI_POLICIES = /* @__PURE__ */ new Set(["aiChat", "notes", "revision", "quiz", "flashcards", "research", "askDocument", "urlSummary"]);
 var BUSY_MESSAGE = "You already have requests in progress. Please wait for them to finish.";
 async function rateLimitGate(policy, identity, options = {}) {
+  if (options.tokenBudget ?? AI_POLICIES.has(policy)) {
+    const budget = await checkRateLimit({ policy: "aiTokens", identity, cost: 0 });
+    if (!budget.allowed) {
+      logSecurityEvent("rate_limited", { policy: "aiTokens", reason: budget.reason ?? "limit" });
+      return { allowed: false, result: budget, reason: budget.reason === "backend_unavailable" ? "backend_unavailable" : "token_budget" };
+    }
+  }
   const result = await checkRateLimit({ policy, identity });
   if (!result.allowed) {
     logSecurityEvent("rate_limited", {
@@ -5386,13 +6051,14 @@ async function enforceHttpLimit(res, policy, identity, options = {}) {
   for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
   const status = gate.reason === "backend_unavailable" ? 503 : 429;
   res.status(status).json({
-    error: gate.reason === "concurrency" ? BUSY_MESSAGE : RATE_LIMIT_MESSAGE,
+    error: gate.reason === "concurrency" ? BUSY_MESSAGE : gate.reason === "token_budget" ? TOKEN_BUDGET_MESSAGE : RATE_LIMIT_MESSAGE,
     retryAfterSeconds: gate.result.retryAfterSec
   });
   return { ok: false };
 }
 
 // server/_core/trpc.ts
+init_rateLimit();
 var isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 var t = initTRPC.context().create({
   transformer: superjson,
@@ -5449,11 +6115,11 @@ function limitedProcedure(policy) {
         applyRateLimitHeaders(ctx, gate.result);
         throw new TRPCError2({
           code: gate.reason === "backend_unavailable" ? "SERVICE_UNAVAILABLE" : "TOO_MANY_REQUESTS",
-          message: gate.reason === "concurrency" ? BUSY_MESSAGE : RATE_LIMIT_MESSAGE
+          message: gate.reason === "concurrency" ? BUSY_MESSAGE : gate.reason === "token_budget" ? TOKEN_BUDGET_MESSAGE : RATE_LIMIT_MESSAGE
         });
       }
       try {
-        return await next();
+        return await runWithUser(ctx.user.id, () => next());
       } finally {
         await gate.release();
       }
@@ -5484,6 +6150,8 @@ var systemRouter = router({
   ).query(() => ({
     ok: true
   })),
+  /** Admin only: today's (or the last N days') AI usage and cooldowns per provider/model. */
+  providerQuota: adminProcedure.input(z.object({ days: z.number().int().min(1).max(31).default(1) }).optional()).query(async ({ input }) => getProviderQuotaSummary(input?.days ?? 1)),
   notifyOwner: adminProcedure.input(
     z.object({
       title: z.string().min(1, "title is required"),
@@ -5496,6 +6164,9 @@ var systemRouter = router({
     };
   })
 });
+
+// server/routers.ts
+init_db();
 
 // server/validators.ts
 import { z as z2 } from "zod";
@@ -6104,6 +6775,7 @@ function resolveApiUrl2(req) {
 }
 
 // server/security/http.ts
+init_errors();
 var PRODUCTION_ORIGIN = "https://student-gptt.vercel.app";
 var DEV_ORIGINS = [
   "http://localhost:3000",
@@ -6205,6 +6877,51 @@ function securityHeadersMiddleware(env = process.env) {
   };
 }
 
+// server/app.ts
+init_rateLimit();
+
+// server/security/maintenance.ts
+init_rateLimitStores();
+var envDays = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+};
+async function runCleanup(exec, options = {}) {
+  const batch = Math.max(100, Math.min(1e4, options.batch ?? 2e3));
+  const maxBatches = Math.max(1, Math.min(20, options.maxBatches ?? 5));
+  const result = { rateLimitCounters: 0, rateLimitSlots: 0, aiProviderQuota: 0, aiRequests: 0, usageCounters: 0 };
+  const store = new DatabaseStore(exec);
+  for (let i = 0; i < maxBatches; i++) {
+    const r = await store.cleanup(batch);
+    result.rateLimitCounters += r.counters;
+    result.rateLimitSlots += r.slots;
+    if (r.counters < batch && r.slots < batch) break;
+  }
+  const providerDays = envDays("PROVIDER_QUOTA_RETENTION_DAYS", 60);
+  const requestDays = envDays("AI_REQUESTS_RETENTION_DAYS", 90);
+  const cutoffMonth = new Date(Date.UTC((/* @__PURE__ */ new Date()).getUTCFullYear(), (/* @__PURE__ */ new Date()).getUTCMonth() - 13, 1)).toISOString().slice(0, 7);
+  const loop = async (sql2, params, key) => {
+    for (let i = 0; i < maxBatches; i++) {
+      const r = await exec.run(sql2, params);
+      result[key] += r.affectedRows;
+      if (r.affectedRows < batch) break;
+    }
+  };
+  await loop(
+    `DELETE FROM \`aiProviderQuota\` WHERE \`dayKey\` < CAST(DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL ${providerDays} DAY, '%Y%m%d') AS UNSIGNED) LIMIT ${batch}`,
+    [],
+    "aiProviderQuota"
+  );
+  await loop(`DELETE FROM \`aiRequests\` WHERE \`createdAt\` < (UTC_TIMESTAMP() - INTERVAL ${requestDays} DAY) LIMIT ${batch}`, [], "aiRequests");
+  await loop(`DELETE FROM \`usageCounters\` WHERE \`periodKey\` < ? LIMIT ${batch}`, [cutoffMonth], "usageCounters");
+  return result;
+}
+
+// server/app.ts
+init_db();
+init_errors();
+import { timingSafeEqual } from "node:crypto";
+
 // server/security/config.ts
 function validateRuntimeEnvironment(env = process.env) {
   const production = env.NODE_ENV === "production" || Boolean(env.VERCEL);
@@ -6214,8 +6931,14 @@ function validateRuntimeEnvironment(env = process.env) {
   for (const name of ["DATABASE_URL", "SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"]) {
     if (!env[name]) errors.push(`Required environment variable ${name} is not set (related features will fail closed).`);
   }
-  if (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN) {
-    warnings.push("UPSTASH_REDIS_REST_URL/TOKEN are not set: rate limits fall back to per-instance memory and are NOT consistent across serverless instances.");
+  if ((env.RATE_LIMIT_BACKEND ?? "").toLowerCase() === "redis" && (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN)) {
+    warnings.push("RATE_LIMIT_BACKEND=redis but the Upstash credentials are missing: the database backend is used instead.");
+  }
+  if ((env.RATE_LIMIT_BACKEND ?? "").toLowerCase() === "memory") {
+    warnings.push("RATE_LIMIT_BACKEND=memory is ignored in production: rate limits use the database (apply drizzle migration 0006 first; expensive endpoints answer 503 until the tables exist).");
+  }
+  if (!env.CRON_SECRET || env.CRON_SECRET.length < 16) {
+    warnings.push("CRON_SECRET is not set (or shorter than 16 characters): the daily cleanup route is disabled and expired rate-limit rows are only removed opportunistically.");
   }
   if (!env.ALLOWED_ORIGINS) {
     warnings.push("ALLOWED_ORIGINS is not set: only the default production origin is allowed by CORS.");
@@ -6470,11 +7193,15 @@ function createExpressApp() {
           cancelled = true;
           reader.cancel().catch(() => void 0);
         });
+        let streamedChars = 0;
         while (!cancelled) {
           const { done, value } = await reader.read();
           if (done) break;
-          res.write(decoder.decode(value, { stream: true }));
+          const chunk = decoder.decode(value, { stream: true });
+          streamedChars += chunk.length;
+          res.write(chunk);
         }
+        await chargeUsage({ policy: "aiTokens", identity: `u:${user.id}`, amount: Math.ceil((content2.length + streamedChars) / 4) });
         res.end();
       } finally {
         await gate.release();
@@ -6501,6 +7228,22 @@ function createExpressApp() {
       return res.status(503).json({ error: "Authentication is not configured." });
     }
     return res.json({ url, anonKey });
+  });
+  app2.get("/api/maintenance/cleanup", async (req, res) => {
+    const secret = process.env.CRON_SECRET;
+    if (!secret || secret.length < 16) return res.status(404).json({ error: { message: "Route not found." } });
+    const given = Buffer.from((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
+    const expected = Buffer.from(secret);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      logSecurityEvent("unauthorized_access", { path: "/api/maintenance/cleanup" });
+      return res.status(401).json({ error: "Unauthorized." });
+    }
+    try {
+      return res.json({ ok: true, deleted: await runCleanup(sharedSqlExecutor) });
+    } catch (error) {
+      logInternalError(error, { requestId: req.requestId, where: "cleanup" });
+      return res.status(500).json({ error: "Cleanup failed." });
+    }
   });
   registerStorageProxy(app2);
   registerOAuthRoutes(app2);

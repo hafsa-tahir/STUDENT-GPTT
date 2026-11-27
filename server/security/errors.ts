@@ -115,7 +115,8 @@ export type SecurityEvent =
   | "suspicious_activity"
   | "admin_action"
   | "storage_denied"
-  | "internal_error";
+  | "internal_error"
+  | "rate_limit_backend_error";
 
 /** Structured security log line. Never pass raw tokens, prompts or document text. */
 export function logSecurityEvent(event: SecurityEvent, details: Record<string, unknown> = {}): void {

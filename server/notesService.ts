@@ -751,6 +751,14 @@ export async function listRevisionGuides(userId: number, subjectId?: number | nu
 
 export async function deleteRevisionGuide(userId: number, revisionId: number) {
   const db = database(await getDb());
+  // Ownership is verified first (consistent with deleteStudyNote): a guide that is not yours behaves exactly like one
+  // that does not exist, instead of silently "succeeding".
+  const owned = await db
+    .select({ id: revisionGuides.id })
+    .from(revisionGuides)
+    .where(and(eq(revisionGuides.id, revisionId), eq(revisionGuides.userId, userId)))
+    .limit(1);
+  if (!owned[0]) throw new Error("Revision guide not found.");
   await db
     .delete(revisionGuides)
     .where(and(eq(revisionGuides.id, revisionId), eq(revisionGuides.userId, userId)));

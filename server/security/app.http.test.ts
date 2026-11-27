@@ -161,6 +161,26 @@ describe("error handling and body limits", () => {
   });
 });
 
+describe("maintenance cleanup route", () => {
+  const saved = process.env.CRON_SECRET;
+  afterAll(() => { if (saved === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = saved; });
+
+  it("is disabled (404) unless CRON_SECRET is configured", async () => {
+    delete process.env.CRON_SECRET;
+    expect((await request("GET", "/api/maintenance/cleanup")).status).toBe(404);
+    process.env.CRON_SECRET = "short";
+    expect((await request("GET", "/api/maintenance/cleanup", { headers: { Authorization: "Bearer short" } })).status).toBe(404);
+  });
+
+  it("requires the exact bearer secret when enabled", async () => {
+    process.env.CRON_SECRET = "a-long-random-cron-secret-123";
+    expect((await request("GET", "/api/maintenance/cleanup")).status).toBe(401);
+    expect((await request("GET", "/api/maintenance/cleanup", { headers: { Authorization: "Bearer wrong-secret" } })).status).toBe(401);
+    expect((await request("GET", "/api/maintenance/cleanup", { headers: { Authorization: "Bearer a-long-random-cron-secret-124" } })).status).toBe(401);
+    expect((await request("GET", "/api/maintenance/cleanup", { headers: { Authorization: "Bearer a-long-random-cron-secret-123", Origin: "https://evil.example" } })).status).toBe(403);
+  });
+});
+
 describe("rate limiting (last: it exhausts the anonymous per-IP bucket)", () => {
   it("returns HTTP 429 with Retry-After for repeated anonymous requests", async () => {
     __resetRateLimitForTests();

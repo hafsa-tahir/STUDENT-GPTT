@@ -12,7 +12,10 @@ import { streamLLM } from "./_core/llm";
 import { resolveApiUrl } from "./_core/urlResolver";
 import { corsMiddleware, securityHeadersMiddleware } from "./security/http";
 import { enforceHttpLimit } from "./security/enforce";
-import { getClientIp } from "./security/rateLimit";
+import { chargeUsage, getClientIp } from "./security/rateLimit";
+import { runCleanup } from "./security/maintenance";
+import { sharedSqlExecutor } from "./db";
+import { timingSafeEqual } from "node:crypto";
 import { logInternalError, logSecurityEvent, newRequestId, safeErrorMessage } from "./security/errors";
 import { UPLOAD_LIMITS, UploadRejectedError, base64DecodedSize } from "./security/uploadValidation";
 import { StorageUnavailableError } from "./storage";
@@ -290,7 +293,10 @@ export function createExpressApp() {
         res.status(200).set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive" });
         const reader = upstream.body.getReader(); const decoder = new TextDecoder(); let cancelled = false;
         res.on("close", () => { cancelled = true; reader.cancel().catch(() => undefined); });
-        while (!cancelled) { const { done, value } = await reader.read(); if (done) break; res.write(decoder.decode(value, { stream: true })); }
+        let streamedChars = 0;
+        while (!cancelled) { const { done, value } = await reader.read(); if (done) break; const chunk = decoder.decode(value, { stream: true }); streamedChars += chunk.length; res.write(chunk); }
+        // Streaming responses carry no usage report: charge an estimate (about 4 characters per token) to the daily AI budget.
+        await chargeUsage({ policy: "aiTokens", identity: `u:${user.id}`, amount: Math.ceil((content.length + streamedChars) / 4) });
         res.end();
       } finally {
         await gate.release();
@@ -322,6 +328,24 @@ export function createExpressApp() {
     }
     // The anon key is public by design (row-level security protects data). The service-role key is never returned.
     return res.json({ url, anonKey });
+  });
+
+  // Daily maintenance (Vercel Cron sends "Authorization: Bearer $CRON_SECRET"). Disabled (404) unless CRON_SECRET is set.
+  app.get("/api/maintenance/cleanup", async (req, res) => {
+    const secret = process.env.CRON_SECRET;
+    if (!secret || secret.length < 16) return res.status(404).json({ error: { message: "Route not found." } });
+    const given = Buffer.from((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
+    const expected = Buffer.from(secret);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      logSecurityEvent("unauthorized_access", { path: "/api/maintenance/cleanup" });
+      return res.status(401).json({ error: "Unauthorized." });
+    }
+    try {
+      return res.json({ ok: true, deleted: await runCleanup(sharedSqlExecutor) });
+    } catch (error) {
+      logInternalError(error, { requestId: (req as Request & { requestId?: string }).requestId, where: "cleanup" });
+      return res.status(500).json({ error: "Cleanup failed." });
+    }
   });
 
   registerStorageProxy(app);

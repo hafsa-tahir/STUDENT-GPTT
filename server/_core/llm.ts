@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ENV } from "./env";
+import { currentUserId } from "../security/requestContext";
+import { chargeUsage } from "../security/rateLimit";
+import { isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, providerKeyFor, trackProviderUsage } from "../security/providerQuota";
 
 export type Role = "system" | "user" | "assistant" | "tool" | "function";
 
@@ -336,6 +339,11 @@ const fetchWithBackoff = async (
       const retryAfterMs = parseRetryAfter(
         response.headers.get("retry-after")
       );
+      // A long Retry-After on a 429 means the provider's quota is exhausted (not a blip): fail over immediately instead of
+      // sleeping up to 30 s twice. The caller records a shared cooldown so other requests skip this provider too.
+      if (response.status === 429 && (retryAfterMs ?? 0) > 5000) {
+        return response;
+      }
       try {
         await response.body?.cancel();
       } catch {
@@ -518,7 +526,7 @@ let zeroGpuQuotaExhaustedUntil = 0;
 // Real measured usage per provider/model/key (in-memory; resets on restart / serverless cold start)
 const llmUsageTally = new Map<string, { calls: number; promptTokens: number; completionTokens: number }>();
 
-function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, response: Response): void {
+function recordLLMUsageLocal(candidate: ProviderCandidate, data: InvokeResult, response: Response): void {
   try {
     const usage = (data as unknown as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
     const keyIdx = ENV.groqApiKeys.indexOf(candidate.key);
@@ -539,6 +547,30 @@ function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, respon
     );
   } catch {
     // logging must never break a request
+  }
+}
+
+/**
+ * Records a successful provider call: in-process tally (log line) + shared database accounting
+ * (per provider/model daily usage, and the calling user's daily AI token budget). Best-effort, bounded by a short timeout.
+ */
+async function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, response: Response): Promise<void> {
+  recordLLMUsageLocal(candidate, data, response);
+  try {
+    const usage = (data as unknown as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
+    const prompt = usage?.prompt_tokens ?? 0;
+    const completion = usage?.completion_tokens ?? 0;
+    const total = usage?.total_tokens ?? prompt + completion;
+    const userId = currentUserId();
+    await Promise.race([
+      Promise.all([
+        trackProviderUsage({ providerKey: providerKeyFor(candidate), promptTokens: prompt, completionTokens: completion }),
+        userId && total > 0 ? chargeUsage({ policy: "aiTokens", identity: `u:${userId}`, amount: total }) : Promise.resolve(),
+      ]),
+      new Promise(resolve => setTimeout(resolve, 3000)),
+    ]);
+  } catch {
+    // accounting must never break an AI response
   }
 }
 
@@ -583,7 +615,7 @@ async function callGradioZeroGpuSpace(
   maxTokens: number,
   temperature: number
 ): Promise<InvokeResult | null> {
-  if (Date.now() < zeroGpuQuotaExhaustedUntil) {
+  if (Date.now() < zeroGpuQuotaExhaustedUntil || (await isProviderCoolingDown("hf-zerogpu"))) {
     return null;
   }
   const baseUrl = rawUrl.replace(/\/v1\/chat\/completions$/, "").replace(/\/$/, "");
@@ -622,6 +654,7 @@ async function callGradioZeroGpuSpace(
     if (sseText.includes("event: error") || sseText.toLowerCase().includes("exceeded your gpu quota")) {
       console.warn("[Custom ZeroGPU Model] Daily GPU quota reached — switching directly to Layer 2 (Groq/Gemini) for 30 mins.");
       zeroGpuQuotaExhaustedUntil = Date.now() + 30 * 60 * 1000;
+      await markProviderLimited("hf-zerogpu", 30 * 60);
       return null;
     }
     const lines = sseText.split("\n");
@@ -631,6 +664,7 @@ async function callGradioZeroGpuSpace(
         const replyText = Array.isArray(dataArr) && typeof dataArr[0] === "string" ? dataArr[0] : "";
         if (replyText) {
           console.log(`[Custom ZeroGPU Model] Answered via ${baseUrl} (${replyText.length} chars)`);
+          await trackProviderUsage({ providerKey: "hf-zerogpu", promptTokens: 0, completionTokens: 0 });
           return {
             id: `hf-zerogpu-${Date.now()}`,
             created: Math.floor(Date.now() / 1000),
@@ -733,7 +767,14 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     return cachedHit;
   }
 
-  const candidates = getProviderCandidates(model, isStructuredJson);
+  const allCandidates = getProviderCandidates(model, isStructuredJson);
+  // Providers that recently answered 429 (shared cooldown stored in the database, so all serverless instances agree)
+  // are tried LAST instead of first: normally they are skipped because an earlier provider answers, but they are never
+  // dropped, so a request is not left without an attempt when everything else fails.
+  const available: ProviderCandidate[] = [];
+  const cooling: ProviderCandidate[] = [];
+  for (const c of allCandidates) ((await isProviderCoolingDown(providerKeyFor(c))) ? cooling : available).push(c);
+  const candidates = [...available, ...cooling];
   let lastError = "LLM invoke failed";
 
   for (const candidate of candidates) {
@@ -809,7 +850,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
 
       if (response.ok) {
         const data = (await response.json()) as InvokeResult;
-        recordLLMUsage(candidate, data, response);
+        await recordLLMUsage(candidate, data, response);
         if (data && Array.isArray(data.choices) && data.choices.length > 0 && data.choices[0]?.message) {
           if (typeof data.choices[0].message.content === "string") {
             data.choices[0].message.content = data.choices[0].message.content
@@ -833,6 +874,9 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
       }
 
       const errorText = await response.text();
+      if (response.status === 429) {
+        await markProviderLimited(providerKeyFor(candidate), parseRetryAfterSeconds(response.headers.get("retry-after")));
+      }
       lastError = `[${candidate.name}] failed: ${response.status} ${response.statusText} – ${errorText}`;
       console.warn(`Provider ${candidate.name} failed with ${response.status}; trying next provider candidate...`);
     } catch (err) {

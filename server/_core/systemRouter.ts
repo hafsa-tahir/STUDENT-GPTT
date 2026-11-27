@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { notifyOwner } from "./notification";
+import { getProviderQuotaSummary } from "../security/providerQuota";
 import { adminProcedure, publicProcedure, router } from "./trpc";
 
 export const systemRouter = router({
@@ -12,6 +13,11 @@ export const systemRouter = router({
     .query(() => ({
       ok: true,
     })),
+
+  /** Admin only: today's (or the last N days') AI usage and cooldowns per provider/model. */
+  providerQuota: adminProcedure
+    .input(z.object({ days: z.number().int().min(1).max(31).default(1) }).optional())
+    .query(async ({ input }) => getProviderQuotaSummary(input?.days ?? 1)),
 
   notifyOwner: adminProcedure
     .input(

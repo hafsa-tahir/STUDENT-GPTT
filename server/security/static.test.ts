@@ -121,6 +121,32 @@ describe("dangerous patterns are gone from source", () => {
   });
 });
 
+describe("rate limiting is database-backed (no in-memory counters in production)", () => {
+  it("MemoryStore is only constructed by the limiter facade itself", () => {
+    for (const f of sourceFiles()) {
+      if (f === "server/security/rateLimit.ts" || f === "server/security/rateLimitStores.ts") continue;
+      expect(read(f), f).not.toMatch(/new MemoryStore\(/);
+    }
+  });
+
+  it("the facade refuses memory in production and fails closed for expensive policies", () => {
+    const facade = read("server/security/rateLimit.ts");
+    expect(facade).toMatch(/isProduction\(env\)\) return 'database'/);
+    expect(facade).toContain("if (policy.expensive) return unavailable(policy)");
+    expect(facade).not.toMatch(/process\.env\.RATE_LIMIT_FAIL_CLOSED/);
+  });
+
+  it("the cleanup cron is wired: route exists, vercel.json schedules it, migration 0006 is journaled", () => {
+    expect(read("server/app.ts")).toContain('"/api/maintenance/cleanup"');
+    const vercel = JSON.parse(read("vercel.json"));
+    expect(vercel.crons).toEqual([{ path: "/api/maintenance/cleanup", schedule: expect.any(String) }]);
+    const journal = JSON.parse(read("drizzle/meta/_journal.json"));
+    expect(journal.entries.some((e: { tag: string }) => e.tag.startsWith("0006_"))).toBe(true);
+    const migration = read("drizzle/0006_dazzling_tenebrous.sql");
+    for (const table of ["rateLimitCounters", "rateLimitSlots", "aiProviderQuota"]) expect(migration).toContain("CREATE TABLE `" + table + "`");
+  });
+});
+
 describe("deployment configuration", () => {
   it("vercel.json ships the same CSP as the server and the baseline security headers", () => {
     const vercel = JSON.parse(read("vercel.json"));

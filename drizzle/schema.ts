@@ -1,4 +1,4 @@
-import { boolean, index, int, json, mediumtext, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { bigint, boolean, index, int, json, mediumtext, mysqlEnum, mysqlTable, primaryKey, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 
 export const users = mysqlTable("users", {
   id: int("id").autoincrement().primaryKey(),
@@ -172,6 +172,38 @@ export const usageCounters = mysqlTable("usageCounters", {
 export const aiRequests = mysqlTable("aiRequests", {
   id: int("id").autoincrement().primaryKey(), userId: int("userId").notNull().references(() => users.id, { onDelete: "cascade" }), feature: mysqlEnum("feature", ["chat", "quiz", "flashcards", "embedding", "document_qa"]).notNull(), model: varchar("model", { length: 100 }), status: mysqlEnum("status", ["started", "complete", "failed", "rate_limited"]).notNull(), promptTokens: int("promptTokens").default(0).notNull(), completionTokens: int("completionTokens").default(0).notNull(), latencyMs: int("latencyMs"), errorCode: varchar("errorCode", { length: 100 }), createdAt: timestamp("createdAt").defaultNow().notNull(),
 }, table => [index("ai_requests_user_feature_created_idx").on(table.userId, table.feature, table.createdAt)]);
+
+/**
+ * Database-backed rate limiting (see security/RATE_LIMITING_DESIGN.md).
+ * One row per (policy, identity). Up to three windows live in the same row so that ALL windows can be checked and
+ * incremented by a single atomic conditional UPDATE (all-or-nothing; denied requests never consume quota).
+ * bucketKey = sha256(policy + ":" + identity) - raw user ids / IP addresses / e-mails are never stored.
+ * wNStart is the window index (UNIX_TIMESTAMP() DIV windowSec, computed by the database clock, so Vercel instance
+ * clocks never matter). Windows reset lazily; expiresAt (unix seconds) drives cleanup.
+ */
+export const rateLimitCounters = mysqlTable("rateLimitCounters", {
+  bucketKey: varchar("bucketKey", { length: 64 }).primaryKey(),
+  policy: varchar("policy", { length: 32 }).notNull(),
+  w0Start: bigint("w0Start", { mode: "number" }).default(0).notNull(), w0Count: int("w0Count").default(0).notNull(),
+  w1Start: bigint("w1Start", { mode: "number" }).default(0).notNull(), w1Count: int("w1Count").default(0).notNull(),
+  w2Start: bigint("w2Start", { mode: "number" }).default(0).notNull(), w2Count: int("w2Count").default(0).notNull(),
+  expiresAt: bigint("expiresAt", { mode: "number" }).notNull(),
+}, table => [index("rate_limit_counters_expires_idx").on(table.expiresAt)]);
+
+/** Concurrency leases: one row per slot. A slot is free when expiresAtMs < now (crash-safe via TTL). */
+export const rateLimitSlots = mysqlTable("rateLimitSlots", {
+  bucketKey: varchar("bucketKey", { length: 64 }).notNull(), slot: int("slot").notNull(),
+  token: varchar("token", { length: 36 }), expiresAtMs: bigint("expiresAtMs", { mode: "number" }).default(0).notNull(),
+}, table => [primaryKey({ columns: [table.bucketKey, table.slot] }), index("rate_limit_slots_expires_idx").on(table.expiresAtMs)]);
+
+/** Per AI provider/model daily usage and cooldowns (shared by all serverless instances). */
+export const aiProviderQuota = mysqlTable("aiProviderQuota", {
+  providerKey: varchar("providerKey", { length: 96 }).notNull(), dayKey: int("dayKey").notNull(),
+  requests: int("requests").default(0).notNull(), promptTokens: bigint("promptTokens", { mode: "number" }).default(0).notNull(),
+  completionTokens: bigint("completionTokens", { mode: "number" }).default(0).notNull(), rateLimited: int("rateLimited").default(0).notNull(),
+  cooldownUntil: bigint("cooldownUntil", { mode: "number" }).default(0).notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+}, table => [primaryKey({ columns: [table.providerKey, table.dayKey] })]);
 
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;

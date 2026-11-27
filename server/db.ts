@@ -6,6 +6,8 @@ import { ENV } from "./_core/env";
 import mysql from "mysql2";
 import dns from "node:dns";
 import { redactString } from "./security/errors";
+import { __registerSharedSqlExecutor } from "./security/rateLimit";
+import { poolExecutor } from "./security/sqlExecutor";
 
 try {
   dns.setDefaultResultOrder("ipv4first");
@@ -14,6 +16,17 @@ try {
 }
 
 let _db: ReturnType<typeof drizzle> | null = null;
+let _pool: mysql.Pool | null = null;
+
+/** Raw mysql2 pool (shared with drizzle) for the rate limiter and maintenance jobs. */
+export async function getMysqlPool(): Promise<mysql.Pool | null> {
+  await getDb();
+  return _pool;
+}
+
+/** The pooled SQL executor used by the database-backed rate limiter, provider quota tracking and cleanup. */
+export const sharedSqlExecutor = poolExecutor(getMysqlPool);
+__registerSharedSqlExecutor(() => sharedSqlExecutor);
 
 export class DatabaseConfigError extends Error {
   constructor(message: string) {
@@ -73,6 +86,7 @@ export async function getDb() {
         // Bounded wait queue: when the pool is saturated callers get a controlled error instead of waiting forever.
         queueLimit: 50,
       });
+      _pool = pool;
       _db = drizzle(pool);
     } catch (error) {
       console.warn("[Database] Failed to initialise connection:", redactString(error instanceof Error ? error.message : String(error)));

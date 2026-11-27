@@ -64,7 +64,7 @@ describe("no plaintext credentials in tracked files", () => {
         } catch { /* not a JWT */ }
       }
     }
-    expect(findings).toEqual([]);
+    expect(findings, "findings: " + JSON.stringify(findings)).toEqual([]);
   });
 });
 

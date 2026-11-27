@@ -1,17 +1,30 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
+import {
+  DatabaseStore, MemoryStore, RedisStore,
+  type RateLimitStore, type SlotLease, type SqlExecutor, type WindowSpec,
+} from './rateLimitStores';
+
+/**
+ * Rate limiting facade. Backends (see rateLimitStores.ts, security/RATE_LIMITING_DESIGN.md):
+ *   database (default in production) | redis (optional, RATE_LIMIT_BACKEND=redis) | memory (dev/tests only).
+ * Production NEVER uses in-memory counters. When the backend is unavailable, EXPENSIVE policies fail closed (503);
+ * cheap policies fail open (the app itself needs the same database).
+ */
 
 export type PolicyName =
   | 'api' | 'aiChat' | 'notes' | 'revision' | 'quiz' | 'flashcards' | 'research'
-  | 'urlSummary' | 'externalSearch' | 'upload' | 'askDocument' | 'tts' | 'auth' | 'ipUnauthenticated';
+  | 'urlSummary' | 'externalSearch' | 'upload' | 'askDocument' | 'tts' | 'auth' | 'ipUnauthenticated'
+  | 'aiTokens';
 
-export interface WindowDef { name: string; limit: number; windowSec: number }
+export type WindowDef = WindowSpec;
 export interface Policy { windows: WindowDef[]; maxConcurrent?: number; expensive: boolean }
 
 export interface RateLimitResult {
   allowed: boolean;
   retryAfterSec: number;
   limit: number;
+  /** -1 when the backend does not compute it (database backend, allowed requests). */
   remaining: number;
   windowName?: string;
   reason?: 'limit' | 'backend_unavailable';
@@ -33,23 +46,40 @@ export const POLICIES: Record<PolicyName, Policy> = {
   upload: { windows: [w('hour', 10, HOUR), w('minute', 3, MIN)], expensive: true },
   askDocument: { windows: [w('hour', 30, HOUR), w('minute', 6, MIN)], maxConcurrent: 2, expensive: true },
   tts: { windows: [w('minute', 20, MIN)], expensive: true },
-  auth: { windows: [w('15min', 10, 15 * MIN)], expensive: true },
-  ipUnauthenticated: { windows: [w('minute', 60, MIN)], expensive: true },
+  // These two protect login bootstrapping / failed-auth throttling: failing closed would lock everyone out.
+  auth: { windows: [w('15min', 10, 15 * MIN)], expensive: false },
+  ipUnauthenticated: { windows: [w('minute', 60, MIN)], expensive: false },
+  // Per-user daily AI token budget (units = tokens), charged after each AI call from the provider's usage report.
+  aiTokens: { windows: [w('day', 100_000, DAY)], expensive: true },
 };
 
-const REDIS_TIMEOUT_MS = 2000;
 const CONCURRENCY_TTL_SEC = 120;
-const MAX_MEM_KEYS = 10_000;
 
-// ---------- config (lazy) ----------
+/* ---------------- configuration ---------------- */
+
+const isProduction = (env: NodeJS.ProcessEnv = process.env) => env.NODE_ENV === 'production' || Boolean(env.VERCEL);
+const disabled = () => process.env.NODE_ENV === 'test' && process.env.RATE_LIMIT_DISABLED === 'true';
+
 function redisConfig(): { url: string; token: string } | null {
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) return null;
   return { url: url.replace(/\/+$/, ''), token };
 }
-const failClosed = () => process.env.RATE_LIMIT_FAIL_CLOSED === 'true';
-const disabled = () => process.env.NODE_ENV === 'test' && process.env.RATE_LIMIT_DISABLED === 'true';
+
+export type Backend = 'database' | 'redis' | 'memory';
+
+/**
+ * production: database (default) or redis (explicit opt-in with credentials). "memory" is refused in production.
+ * development/test: memory by default; set RATE_LIMIT_BACKEND=database to exercise the SQL store locally.
+ */
+export function resolveBackend(env: NodeJS.ProcessEnv = process.env): Backend {
+  const requested = (env.RATE_LIMIT_BACKEND ?? '').trim().toLowerCase();
+  if (requested === 'redis' && env.UPSTASH_REDIS_REST_URL && env.UPSTASH_REDIS_REST_TOKEN) return 'redis';
+  if (requested === 'database') return 'database';
+  if (isProduction(env)) return 'database'; // 'memory' (or anything else) is never honoured in production
+  return requested === 'memory' || requested === '' ? 'memory' : 'database';
+}
 
 function effectivePolicy(name: PolicyName): Policy {
   const base = POLICIES[name];
@@ -63,168 +93,111 @@ function effectivePolicy(name: PolicyName): Policy {
 
 const hashId = (id: string) => createHash('sha256').update(id).digest('hex');
 
-// ---------- in-memory store ----------
-const memCounters = new Map<string, { count: number; expiresAt: number }>();
+/* ---------------- store selection ---------------- */
 
-function memPrune(now: number) {
-  for (const [k, v] of memCounters) if (v.expiresAt <= now) memCounters.delete(k);
-  while (memCounters.size > MAX_MEM_KEYS) {
-    const first = memCounters.keys().next().value;
-    if (first === undefined) break;
-    memCounters.delete(first);
-  }
-}
-function memIncr(key: string, ttlSec: number, now: number, refresh = false): { count: number; ttl: number } {
-  if (memCounters.size >= MAX_MEM_KEYS) memPrune(now);
-  let e = memCounters.get(key);
-  if (!e || e.expiresAt <= now) {
-    e = { count: 0, expiresAt: now + ttlSec * 1000 };
-  } else if (refresh) e.expiresAt = now + ttlSec * 1000;
-  e.count += 1;
-  memCounters.set(key, e);
-  return { count: e.count, ttl: Math.max(1, Math.ceil((e.expiresAt - now) / 1000)) };
+const memoryStore = new MemoryStore();
+let overrideStore: RateLimitStore | null = null;
+let databaseStore: DatabaseStore | null = null;
+let executorOverride: SqlExecutor | null = null;
+let sharedExecutorFactory: (() => SqlExecutor) | null = null;
+
+/** server/db wires the pooled executor in lazily (keeps this module free of a hard import cycle). */
+export function __registerSharedSqlExecutor(factory: () => SqlExecutor): void {
+  sharedExecutorFactory = factory;
 }
 
-// ---------- redis ----------
-async function redisMulti(cfg: { url: string; token: string }, cmds: (string | number)[][], fetchImpl: typeof fetch): Promise<any[]> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REDIS_TIMEOUT_MS);
-  try {
-    const res = await fetchImpl(`${cfg.url}/multi-exec`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(cmds),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) throw new Error(`redis http ${res.status}`);
-    const data = await res.json();
-    if (!Array.isArray(data) || data.length !== cmds.length) throw new Error('redis bad response');
-    return data.map((d: any) => {
-      if (d && d.error) throw new Error(`redis error: ${d.error}`);
-      return d?.result;
-    });
-  } finally {
-    clearTimeout(timer);
+function getStore(fetchImpl?: typeof fetch): RateLimitStore {
+  if (overrideStore) return overrideStore;
+  const backend = resolveBackend();
+  if (backend === 'memory') return memoryStore;
+  if (backend === 'redis') return new RedisStore(redisConfig()!, fetchImpl ?? fetch);
+  if (!databaseStore) {
+    const exec = executorOverride ?? sharedExecutorFactory?.();
+    if (!exec) throw new Error('database rate-limit executor is not configured');
+    const autoCreate = process.env.RATE_LIMIT_AUTO_MIGRATE === 'true' || (!isProduction() && process.env.RATE_LIMIT_AUTO_MIGRATE !== 'false');
+    databaseStore = new DatabaseStore(exec, { autoCreate });
   }
+  return databaseStore;
 }
 
-function evaluate(policy: Policy, counts: { win: WindowDef; count: number; ttl: number }[]): RateLimitResult {
-  let denied: { win: WindowDef; retry: number } | null = null;
-  let maxRetry = 0;
-  let remaining = Infinity;
-  let tight = counts[0];
-  for (const c of counts) {
-    const rem = Math.max(0, c.win.limit - c.count);
-    if (rem < remaining) { remaining = rem; tight = c; }
-    if (c.count > c.win.limit) {
-      const retry = Math.max(1, Math.ceil(c.ttl));
-      maxRetry = Math.max(maxRetry, retry);
-      if (!denied || retry > denied.retry) denied = { win: c.win, retry };
-    }
-  }
-  if (denied) {
-    return { allowed: false, retryAfterSec: maxRetry, limit: denied.win.limit, remaining: 0, windowName: denied.win.name, reason: 'limit' };
-  }
-  return { allowed: true, retryAfterSec: 0, limit: tight.win.limit, remaining: Number.isFinite(remaining) ? remaining : 0, windowName: tight.win.name };
+let lastBackendLog = 0;
+function logBackendFailure(error: unknown): void {
+  const now = Date.now();
+  if (now - lastBackendLog < 30_000) return;
+  lastBackendLog = now;
+  const code = (error as { code?: string })?.code ?? (error instanceof Error ? error.name : 'unknown');
+  const hint = code === 'ER_NO_SUCH_TABLE' ? ' (apply drizzle migration 0006 before deploying)' : '';
+  console.error(JSON.stringify({ level: 'security', event: 'rate_limit_backend_error', backend: resolveBackend(), code, message: String((error as Error)?.message ?? error).slice(0, 160) + hint }));
 }
+
+/* ---------------- public API ---------------- */
 
 interface Opts { policy: PolicyName; identity: string; fetchImpl?: typeof fetch }
 
-export async function checkRateLimit(opts: Opts): Promise<RateLimitResult> {
+const unavailable = (policy: Policy): RateLimitResult => ({
+  allowed: false, retryAfterSec: 30, limit: policy.windows[0].limit, remaining: 0, reason: 'backend_unavailable',
+});
+
+/**
+ * Atomically checks (and consumes) quota for every window of the policy; all-or-nothing, denied requests never consume.
+ * `cost` = units to consume (default 1). `cost: 0` only checks.
+ */
+export async function checkRateLimit(opts: Opts & { cost?: number }): Promise<RateLimitResult> {
   const policy = effectivePolicy(opts.policy);
   if (disabled()) {
     const l = policy.windows[0].limit;
     return { allowed: true, retryAfterSec: 0, limit: l, remaining: l };
   }
-  const idHash = hashId(opts.identity);
-  const nowMs = Date.now();
-  const nowSec = nowMs / 1000;
-  const keyed = policy.windows.map((win) => ({
-    win,
-    key: `rl:${opts.policy}:${win.name}:${idHash}:${Math.floor(nowSec / win.windowSec)}`,
-  }));
-
-  const cfg = redisConfig();
-  if (cfg) {
-    const f = opts.fetchImpl ?? fetch;
-    try {
-      const counts = await Promise.all(
-        keyed.map(async ({ win, key }) => {
-          const r = await redisMulti(cfg, [['INCR', key], ['EXPIRE', key, win.windowSec, 'NX'], ['TTL', key]], f);
-          const count = Number(r[0]);
-          const ttl = Number(r[2]);
-          if (!Number.isFinite(count)) throw new Error('redis bad count');
-          return { win, count, ttl: Number.isFinite(ttl) && ttl > 0 ? ttl : win.windowSec };
-        }),
-      );
-      return evaluate(policy, counts);
-    } catch {
-      if (failClosed() && policy.expensive) {
-        return { allowed: false, retryAfterSec: 30, limit: policy.windows[0].limit, remaining: 0, reason: 'backend_unavailable' };
-      }
-      // fall through to memory
-    }
+  try {
+    const store = getStore(opts.fetchImpl);
+    const outcome = await store.consume({ policy: opts.policy, identityHash: hashId(opts.identity), windows: policy.windows, cost: opts.cost ?? 1 });
+    return { ...outcome, reason: outcome.allowed ? undefined : 'limit' };
+  } catch (error) {
+    logBackendFailure(error);
+    if (policy.expensive) return unavailable(policy); // fail CLOSED for expensive endpoints
+    return { allowed: true, retryAfterSec: 0, limit: policy.windows[0].limit, remaining: -1 }; // cheap policies fail open
   }
-  const counts = keyed.map(({ win, key }) => {
-    const { count, ttl } = memIncr(key, win.windowSec, nowMs);
-    return { win, count, ttl };
-  });
-  return evaluate(policy, counts);
 }
 
-// ---------- concurrency ----------
+/** Charges usage (e.g. AI tokens) after the fact. Never throws; accounting failures must not break a response. */
+export async function chargeUsage(opts: { policy: PolicyName; identity: string; amount: number; fetchImpl?: typeof fetch }): Promise<void> {
+  if (disabled() || !(opts.amount > 0)) return;
+  const policy = effectivePolicy(opts.policy);
+  try {
+    await getStore(opts.fetchImpl).add({ policy: opts.policy, identityHash: hashId(opts.identity), windows: policy.windows, amount: opts.amount });
+  } catch (error) {
+    logBackendFailure(error);
+  }
+}
+
+const NO_LEASE: SlotLease = { acquired: false, release: async () => undefined };
+
+/** Per-identity in-flight limiter. Expensive policies fail closed when the backend is unavailable. */
 export async function acquireConcurrency(opts: Opts): Promise<{ acquired: boolean; release(): Promise<void> }> {
   const policy = effectivePolicy(opts.policy);
   const max = policy.maxConcurrent;
-  const noop = { acquired: true, release: async () => {} };
-  if (max === undefined || disabled()) return noop;
-  const key = `rl:conc:${opts.policy}:${hashId(opts.identity)}`;
-  const cfg = redisConfig();
-
-  const memAcquire = () => {
-    const nowMs = Date.now();
-    const { count } = memIncr(key, CONCURRENCY_TTL_SEC, nowMs, true);
-    const dec = () => {
-      const e = memCounters.get(key);
-      if (!e) return;
-      e.count = Math.max(0, e.count - 1);
-      if (e.count === 0) memCounters.delete(key);
-    };
-    if (count > max) { dec(); return { acquired: false, release: async () => {} }; }
-    let released = false;
-    return { acquired: true, release: async () => { if (released) return; released = true; dec(); } };
-  };
-
-  if (!cfg) return memAcquire();
-  const f = opts.fetchImpl ?? fetch;
-  const decr = async () => {
-    const r = await redisMulti(cfg, [['DECR', key]], f);
-    if (Number(r[0]) < 0) await redisMulti(cfg, [['INCR', key]], f);
-  };
+  if (max === undefined || disabled()) return { acquired: true, release: async () => undefined };
   try {
-    const r = await redisMulti(cfg, [['INCR', key], ['EXPIRE', key, CONCURRENCY_TTL_SEC]], f);
-    const count = Number(r[0]);
-    if (!Number.isFinite(count)) throw new Error('redis bad count');
-    if (count > max) {
-      await decr().catch(() => {});
-      return { acquired: false, release: async () => {} };
-    }
-    let released = false;
-    return {
-      acquired: true,
-      release: async () => {
-        if (released) return;
-        released = true;
-        try { await decr(); } catch { /* safety TTL will reclaim */ }
-      },
-    };
-  } catch {
-    if (failClosed() && policy.expensive) return { acquired: false, release: async () => {} };
-    return memAcquire();
+    return await getStore(opts.fetchImpl).acquireSlot({ policy: opts.policy, identityHash: hashId(opts.identity), max, ttlSec: CONCURRENCY_TTL_SEC });
+  } catch (error) {
+    logBackendFailure(error);
+    if (policy.expensive) return NO_LEASE;
+    return { acquired: true, release: async () => undefined };
   }
 }
 
-// ---------- client IP ----------
+/** The database-backed store currently in use (for maintenance/cleanup); null for other backends. */
+export function getDatabaseStore(): DatabaseStore | null {
+  try {
+    const store = getStore();
+    return store instanceof DatabaseStore ? store : null;
+  } catch {
+    return null;
+  }
+}
+
+/* ---------------- client IP ---------------- */
+
 type Hdrs = Record<string, string | string[] | undefined>;
 function firstHeader(h: Hdrs, name: string): string | undefined {
   const v = h[name] ?? h[name.toLowerCase()];
@@ -253,6 +226,19 @@ export function rateLimitHeaders(result: RateLimitResult): Record<'Retry-After' 
   };
 }
 
+/* ---------------- test hooks ---------------- */
+
 export function __resetRateLimitForTests(): void {
-  memCounters.clear();
+  memoryStore.reset();
+  overrideStore = null;
+  databaseStore = null;
+  executorOverride = null;
+  lastBackendLog = 0;
+}
+export function __setRateLimitStoreForTests(store: RateLimitStore | null): void {
+  overrideStore = store;
+}
+export function __setRateLimitExecutorForTests(exec: SqlExecutor | null): void {
+  executorOverride = exec;
+  databaseStore = null;
 }

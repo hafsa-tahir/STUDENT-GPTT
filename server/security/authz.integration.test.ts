@@ -152,7 +152,10 @@ describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", 
     await expect(notes.getStudyNote(B, a.note)).rejects.toThrow(notFound);
     await expect(notes.addStickyNote(B, a.note, { content: "x", color: "yellow" })).rejects.toThrow(notFound);
     await expect(notes.deleteStudyNote(B, a.note)).rejects.toThrow(notFound);
-    await expect(notes.deleteRevisionGuide(B, a.guide)).rejects.toThrow();
+    await expect(notes.deleteRevisionGuide(B, a.guide)).rejects.toThrow(notFound);
+    // ...and the attempt must not have deleted anything of A's
+    expect((await notes.listRevisionGuides(A)).some(g => g.id === a.guide)).toBe(true);
+    expect((await notes.listStudyNotes(A)).some(n => n.id === a.note)).toBe(true);
   });
 
   it("chat conversations and document-grounded chat", async () => {

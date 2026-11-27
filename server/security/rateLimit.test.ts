@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
-  checkRateLimit, acquireConcurrency, getClientIp, rateLimitHeaders, __resetRateLimitForTests,
+  checkRateLimit, acquireConcurrency, getClientIp, rateLimitHeaders, __resetRateLimitForTests, __setRateLimitStoreForTests,
 } from './rateLimit';
+import { MemoryStore } from './rateLimitStores';
 
 function fakeUpstash() {
   const store = new Map<string, { v: number; exp: number | null }>();
@@ -19,6 +20,8 @@ function fakeUpstash() {
     const e = live(key);
     switch (op) {
       case 'INCR': { const n = (e?.v ?? 0) + 1; store.set(key, { v: n, exp: e?.exp ?? null }); return n; }
+      case 'INCRBY': { const n = (e?.v ?? 0) + Number(a); store.set(key, { v: n, exp: e?.exp ?? null }); return n; }
+      case 'GET': return e ? String(e.v) : null;
       case 'DECR': { const n = (e?.v ?? 0) - 1; store.set(key, { v: n, exp: e?.exp ?? null }); return n; }
       case 'EXPIRE': {
         const cur = live(key); if (!cur) return 0;
@@ -43,9 +46,9 @@ function fakeUpstash() {
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const ENV_KEYS = ['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN', 'RATE_LIMIT_FAIL_CLOSED', 'RATE_LIMIT_DISABLED',
-  'VERCEL', 'TRUST_PROXY', 'RATE_LIMIT_AICHAT_MINUTE', 'RATE_LIMIT_AICHAT_DAY', 'RATE_LIMIT_NOTES_HOUR'];
+  'VERCEL', 'TRUST_PROXY', 'RATE_LIMIT_BACKEND', 'RATE_LIMIT_AUTO_MIGRATE', 'RATE_LIMIT_AICHAT_MINUTE', 'RATE_LIMIT_AICHAT_DAY', 'RATE_LIMIT_NOTES_HOUR'];
 let saved: Record<string, string | undefined>;
-const useRedis = () => { process.env.UPSTASH_REDIS_REST_URL = 'https://redis.test'; process.env.UPSTASH_REDIS_REST_TOKEN = 'tok'; };
+const useRedis = () => { process.env.RATE_LIMIT_BACKEND = 'redis'; process.env.UPSTASH_REDIS_REST_URL = 'https://redis.test'; process.env.UPSTASH_REDIS_REST_TOKEN = 'tok'; };
 
 beforeEach(() => {
   saved = { NODE_ENV: process.env.NODE_ENV };
@@ -121,51 +124,53 @@ describe('checkRateLimit (redis)', () => {
   });
 });
 
-describe('fallbacks', () => {
-  it('Redis down fails open to memory but still enforces limits', async () => {
+describe('backend failures (no in-memory fallback)', () => {
+  it('Redis down: EXPENSIVE policies fail closed, cheap policies fail open - never an in-process counter', async () => {
     useRedis(); const r = fakeUpstash(); r.state.down = true;
-    const res = [];
-    for (let i = 0; i < 12; i++) res.push(await checkRateLimit({ policy: 'aiChat', identity: 'u', fetchImpl: r.fetchImpl }));
-    expect(res.filter((x) => x.allowed).length).toBe(10);
-    expect(res[11].allowed).toBe(false); expect(res[11].reason).toBe('limit');
+    for (let i = 0; i < 15; i++) {
+      expect(await checkRateLimit({ policy: 'aiChat', identity: 'u', fetchImpl: r.fetchImpl })).toMatchObject({ allowed: false, reason: 'backend_unavailable', retryAfterSec: 30 });
+    }
+    expect((await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl })).allowed).toBe(true);
   });
 
-  it('Redis non-200 also falls back', async () => {
+  it('Redis non-200 also fails closed for expensive policies', async () => {
     useRedis();
     const bad = (async () => new Response('x', { status: 500 })) as unknown as typeof fetch;
     let n = 0;
     for (let i = 0; i < 25; i++) if ((await checkRateLimit({ policy: 'tts', identity: 'u', fetchImpl: bad })).allowed) n++;
-    expect(n).toBe(20);
+    expect(n).toBe(0);
   });
 
-  it('fail-closed denies expensive but api falls back to memory', async () => {
-    useRedis(); const r = fakeUpstash(); r.state.down = true; process.env.RATE_LIMIT_FAIL_CLOSED = 'true';
-    const e = await checkRateLimit({ policy: 'aiChat', identity: 'u', fetchImpl: r.fetchImpl });
-    expect(e).toMatchObject({ allowed: false, reason: 'backend_unavailable', retryAfterSec: 30 });
-    const a = await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl });
-    expect(a.allowed).toBe(true);
-    for (let i = 0; i < 119; i++) await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl });
-    expect((await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl })).allowed).toBe(false);
+  it('production without a configured database executor fails closed (memory is never used)', async () => {
+    (process.env as any).NODE_ENV = 'production';
+    for (let i = 0; i < 5; i++) expect((await checkRateLimit({ policy: 'tts', identity: 'u' }))).toMatchObject({ allowed: false, reason: 'backend_unavailable' });
+    expect((await acquireConcurrency({ policy: 'aiChat', identity: 'u' })).acquired).toBe(false);
   });
 
-  it('fail-closed does not apply when redis not configured', async () => {
-    process.env.RATE_LIMIT_FAIL_CLOSED = 'true';
-    expect((await checkRateLimit({ policy: 'aiChat', identity: 'u' })).allowed).toBe(true);
-  });
-
-  it('no redis configured uses memory without calling fetch', async () => {
+  it('development default is the in-memory store without calling fetch', async () => {
     const f = vi.fn();
     let n = 0;
     for (let i = 0; i < 25; i++) if ((await checkRateLimit({ policy: 'tts', identity: 'u', fetchImpl: f as any })).allowed) n++;
     expect(n).toBe(20); expect(f).not.toHaveBeenCalled();
   });
 
-  it('memory window resets with time', async () => {
+  it('memory window resets with time and denied requests do not consume quota', async () => {
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
-    for (let i = 0; i < 21; i++) await checkRateLimit({ policy: 'tts', identity: 'u' });
+    for (let i = 0; i < 40; i++) await checkRateLimit({ policy: 'tts', identity: 'u' });
     expect((await checkRateLimit({ policy: 'tts', identity: 'u' })).allowed).toBe(false);
     vi.advanceTimersByTime(61_000);
     expect((await checkRateLimit({ policy: 'tts', identity: 'u' })).allowed).toBe(true);
+  });
+
+  it('memory store is all-or-nothing across windows (burst denial does not consume the hourly quota)', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const c = () => checkRateLimit({ policy: 'notes', identity: 'u' });
+    for (let i = 0; i < 3; i++) expect((await c()).allowed).toBe(true);
+    for (let i = 0; i < 5; i++) expect((await c()).windowName).toBe('burst'); // denied, not counted
+    let allowed = 3;
+    for (let m = 1; m < 10; m++) { vi.setSystemTime(new Date(Date.UTC(2026, 0, 1, 0, m))); for (let i = 0; i < 3; i++) if ((await c()).allowed) allowed++; }
+    expect(allowed).toBe(10); // exactly the hourly limit
+    expect((await c()).windowName).toBe('hour');
   });
 });
 
@@ -174,8 +179,9 @@ describe('RATE_LIMIT_DISABLED', () => {
     process.env.NODE_ENV = 'test'; process.env.RATE_LIMIT_DISABLED = 'true';
     for (let i = 0; i < 50; i++) expect((await checkRateLimit({ policy: 'tts', identity: 'u' })).allowed).toBe(true);
   });
-  it('ignored in production', async () => {
+  it('ignored in production (limits still apply)', async () => {
     (process.env as any).NODE_ENV = 'production'; process.env.RATE_LIMIT_DISABLED = 'true';
+    __setRateLimitStoreForTests(new MemoryStore()); // stands in for the database in this unit test
     let n = 0;
     for (let i = 0; i < 50; i++) if ((await checkRateLimit({ policy: 'tts', identity: 'u' })).allowed) n++;
     expect(n).toBe(20);
@@ -221,12 +227,10 @@ describe('acquireConcurrency', () => {
     expect(vals.every((v) => v >= 0)).toBe(true);
   });
 
-  it('redis down: memory fallback enforces; fail-closed denies', async () => {
+  it('redis down: expensive concurrency fails closed (no in-process slots)', async () => {
     useRedis(); const r = fakeUpstash(); r.state.down = true;
     const args = { policy: 'aiChat' as const, identity: 'u', fetchImpl: r.fetchImpl };
-    await acquireConcurrency(args); await acquireConcurrency(args);
     expect((await acquireConcurrency(args)).acquired).toBe(false);
-    process.env.RATE_LIMIT_FAIL_CLOSED = 'true';
     expect((await acquireConcurrency({ ...args, identity: 'other' })).acquired).toBe(false);
   });
 });

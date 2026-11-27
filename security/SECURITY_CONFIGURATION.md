@@ -15,8 +15,11 @@ No secret values appear in this document. Configure secrets only in Vercel **Pro
 | `JWT_SECRET` | legacy | Only used by the legacy OAuth session cookie. Must be a long random value if that flow is used. |
 | `ALLOWED_ORIGINS` | no | Comma-separated exact origins allowed by CORS in addition to `https://student-gptt.vercel.app` (e.g. a custom domain). `*` and `null` are ignored on purpose. |
 | `TRUST_PROXY` | no | `true` only when running outside Vercel behind exactly one trusted reverse proxy. |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | **strongly recommended** | Distributed rate limiting. Without them limits fall back to per-instance memory (still enforced, but **not** shared across serverless instances). |
-| `RATE_LIMIT_FAIL_CLOSED` | no | `true`: if Redis is configured but unreachable, expensive endpoints answer 503 instead of using per-instance memory limits. |
+| `RATE_LIMIT_BACKEND` | no | `database` (default in production: the existing MySQL/TiDB — **apply migration `0006` before deploying**), `redis` (optional alternative, needs the Upstash variables), `memory` (development/tests only; **ignored in production**). |
+| `RATE_LIMIT_AUTO_MIGRATE` | no | `true` creates the rate-limit tables with `CREATE TABLE IF NOT EXISTS` on first use. Default: on in development, **off in production** (least-privilege DB users have no DDL rights). |
+| `CRON_SECRET` | recommended | ≥ 16 random characters. Enables the daily cleanup route `GET /api/maintenance/cleanup` (Vercel Cron sends it as `Authorization: Bearer …`). Without it the route answers 404. |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | optional | Only used when `RATE_LIMIT_BACKEND=redis`. |
+| `AI_PROVIDER_TRACKING`, `AI_REQUESTS_RETENTION_DAYS` (90), `PROVIDER_QUOTA_RETENTION_DAYS` (60) | no | Provider quota tracking switch and cleanup retention. |
 | `RATE_LIMIT_<POLICY>_<WINDOW>` | no | Per-limit override, see §4. |
 | `UPLOAD_MAX_PDF_MB` (25), `UPLOAD_MAX_JSON_MB` (6), `UPLOAD_MAX_PAGES` (500), `UPLOAD_MAX_EXTRACTED_CHARS` (1500000), `UPLOAD_MAX_PAGE_IMAGES` (4), `UPLOAD_MAX_PAGE_IMAGE_KB` (1500), `UPLOAD_PARSE_TIMEOUT_MS` (25000) | no | Upload limits. **Vercel rejects request bodies above ~4.5 MB at the platform level**, so the effective cap on Vercel is lower than `UPLOAD_MAX_PDF_MB`; the browser already extracts text for large PDFs and sends only that. |
 | `TTS_CLOUD_ENABLED` | no | `false` disables cloud narration (narration text is sent to Google Translate TTS / StreamElements). Browser SpeechSynthesis keeps working. |
@@ -26,12 +29,13 @@ No secret values appear in this document. Configure secrets only in Vercel **Pro
 
 `.env.example` documents all of these with empty values.
 
-## 2. Redis (Upstash) setup
+## 2. Rate-limit backend (database by default; Redis optional)
 
-1. Create a free Upstash Redis database (region close to your Vercel region).
-2. Copy the **REST** URL and **REST** token into `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` in Vercel.
-3. Counters use the REST `multi-exec` endpoint (`INCR` + `EXPIRE NX` + `TTL`, atomic). Keys are `rl:<policy>:<window>:<sha256(identity)>:<windowIndex>`; raw user ids/IPs are never stored.
-4. **Not yet verified against a live Upstash instance** (only against a faithful fake) — verify on staging (see the deployment checklist).
+* **Default (production): your existing MySQL/TiDB.** Counters are atomic conditional `UPDATE`s on `rateLimitCounters` (all windows of a policy in one statement, database clock), concurrency leases live in `rateLimitSlots`, AI provider usage/cooldowns in `aiProviderQuota`. Raw ids/IPs/e-mails are never stored (sha256 bucket keys). Full design, evidence and limits: [RATE_LIMITING_DESIGN.md](RATE_LIMITING_DESIGN.md).
+* **Apply migration `drizzle/0006_dazzling_tenebrous.sql` before deploying** (`pnpm db:push`). Until the tables exist, expensive endpoints answer **503** (fail closed); cheap ones keep working.
+* **Fail-closed matrix:** database/Redis errors deny all *expensive* policies (503, `Retry-After: 30`) and allow the cheap ones (`api`, `ipUnauthenticated`, `auth`). There is **no in-memory fallback in production**; `RATE_LIMIT_BACKEND=memory` is ignored there.
+* **Cleanup:** Vercel Cron calls `/api/maintenance/cleanup` daily (`vercel.json` `crons`). Set `CRON_SECRET`. It deletes expired counters, idle slots, provider rows > 60 days, `aiRequests` > 90 days and `usageCounters` > 13 months.
+* **Optional Redis:** create an Upstash DB, set `UPSTASH_REDIS_REST_URL/TOKEN` and `RATE_LIMIT_BACKEND=redis`. Redis counts every attempt (including denied ones) and has no all-or-nothing window semantics; provider quota tracking always stays in the database.
 
 ## 3. Supabase private storage
 
@@ -71,8 +75,9 @@ Override pattern: `RATE_LIMIT_<POLICY>_<WINDOW>=<limit>` (policy and window uppe
 | `askDocument` | `notes.askDocument` | 30 / hour, 6 / min | 2 |
 | `upload` | `POST /api/documents/upload` | 10 / hour, 3 / min | – |
 | `tts` | `POST /api/tts` | 20 / minute | – |
+| `aiTokens` | per-user **daily AI token budget** (checked before every AI procedure, charged from the provider's usage report) | 100 000 tokens / day (`RATE_LIMIT_AITOKENS_DAY`) | – |
 
-These are starting points. They were chosen against the free AI quotas the app uses (roughly a few hundred AI calls per day in total), not as business rules. Every denied request returns HTTP **429** (or **503** when fail-closed) with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`. Denied requests still count against their windows (stricter against hammering).
+These are starting points. They were chosen against the free AI quotas the app uses (roughly a few hundred AI calls per day in total), not as business rules. Every denied request returns HTTP **429** (or **503** when fail-closed) with `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`. On the database backend a denied request does **not** consume quota (all windows are checked and incremented in one atomic statement).
 
 Client IP: on Vercel the platform-set `x-vercel-forwarded-for` header is used; elsewhere `req.ip` (with `trust proxy` enabled only via `VERCEL`/`TRUST_PROXY`). A forged `X-Forwarded-For` is never trusted.
 
@@ -101,6 +106,6 @@ Sent by Express (`server/security/http.ts`) **and** by Vercel (`vercel.json`) so
 
 * Supabase: private bucket, no permissive storage policies, email confirmation ON, password-reset redirect URLs limited to `https://student-gptt.vercel.app/**`, Auth rate limits left at (or below) Supabase defaults, leaked-password protection ON (Supabase Auth settings).
 * Vercel: all variables above in Production **and** Preview; do not expose `SUPABASE_SERVICE_ROLE_KEY` to Preview if Preview is public.
-* Hugging Face: make the Space private and set `HF_TOKEN` (see risk SEC-25).
+* Hugging Face: make the Space private and set `HF_TOKEN` (see risk SEC-11).
 * GitHub: enable branch protection, Dependabot alerts, secret scanning + push protection, and require the **Security** workflow on pull requests.
 

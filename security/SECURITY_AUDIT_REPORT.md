@@ -26,7 +26,7 @@ Dependencies (separate): `pnpm audit --prod` went from **2 critical / 12 high / 
 | SEC-03 | Critical | **Unauthenticated `/manus-storage/*` proxy** with path traversal into local files (`path.join(dir, key)` + `sendFile`), public caching, redirect to public URL | `server/_core/storageProxy.ts` | ✅ |
 | SEC-04 | High | **CORS reflected any Origin with credentials**, wildcard fallback | `server/app.ts` | ✅ |
 | SEC-05 | High | **DB TLS certificate verification disabled** (`rejectUnauthorized:false`), unbounded pool queue | `server/db.ts` | 🟡 live strict-TLS test blocked by local DNS |
-| SEC-06 | High | **No rate limiting** on AI/upload/TTS/URL endpoints; chat counter was read-modify-write (racy) and monthly cap raised to 1,000,000 | routers, `app.ts`, `chatService.ts` | 🟡 code + tests; Redis not yet configured/verified |
+| SEC-06 | High | **No rate limiting** on AI/upload/TTS/URL endpoints; chat counter was read-modify-write (racy) and monthly cap raised to 1,000,000 | routers, `app.ts`, `chatService.ts` | 🟡 fixed with a **database-backed** limiter (atomic, fail-closed, no in-memory counters in production; Redis optional) and tested against a real MariaDB; a TiDB run is still required — see [RATE_LIMITING_DESIGN.md](RATE_LIMITING_DESIGN.md) |
 | SEC-07 | High | **Unauthenticated `/api/tts`** (GET, text in URL → logs/proxies), forwards to third parties, `Cache-Control: public`, unbounded buffering | `server/app.ts` | ✅ |
 | SEC-08 | High | **Excessive body limits** (50 MB JSON/urlencoded globally, 25 MB raw, unbounded `for await (chunk of req)`) | `server/app.ts` | ✅ |
 | SEC-09 | High | **Stored XSS vector**: research source URLs validated with `z.string().url()` (accepts `javascript:`) and rendered in `<a href>` | `routers.ts`, `client/.../Research.tsx` | ✅ |
@@ -73,7 +73,7 @@ Strict allow-list middleware (production origin + `ALLOWED_ORIGINS`; dev origins
 `resolveDatabaseConfig()` enforces `rejectUnauthorized: true` + TLS ≥ 1.2 in production (the dev override is ignored there), validates the URL, never echoes it, `queueLimit: 50`. 5 unit tests. **Not verified live**: the strict handshake against the real TiDB host could not run here (`getaddrinfo EAI_AGAIN`, local DNS). TiDB Cloud uses a publicly trusted certificate, so it is expected to work — confirm on staging before production.
 
 ### SEC-06 Rate limiting
-`server/security/rateLimit.ts` (Upstash REST, atomic `multi-exec` fixed windows, hashed identities, burst + long windows, per-user concurrency slots, in-memory fallback so expensive endpoints are never unlimited, optional fail-closed). Wired into tRPC (`limitedProcedure`) and Express routes; failed-auth throttling per IP; anti-spoof client IP. 25 tests with a faithful fake Redis. **Not verified against a live Upstash instance.** Note the free AI quotas (not these limits) are the real capacity ceiling.
+Originally an Upstash-only design with an in-memory fallback; replaced with a **database-backed** limiter on the existing MySQL/TiDB (migration `0006`): one atomic conditional `UPDATE` checks and increments every window of a policy (all-or-nothing, database clock), token-scoped concurrency leases, a per-user daily AI token budget, shared AI provider quota/cooldown tracking, daily cleanup (Vercel Cron). Expensive endpoints **fail closed** (503) when the database is unavailable or the tables are missing; production never uses in-process counters. Verified on a real MariaDB 11.4.5 server: 400 concurrent requests over 4 independent connection pools with limit 50 → exactly 50 admitted; plus slot/lease, cleanup, fail-closed and provider-quota tests. Redis remains an optional backend. **Not verified on TiDB yet.**
 
 ### SEC-07 TTS
 Authenticated `POST`, 300-char cap, per-user limit, fixed provider hosts, `redirect:'error'`, audio content-type check, 2 MB streaming cap, `Cache-Control: private, no-store`, GET removed, client updated (blob playback; browser SpeechSynthesis path untouched). **Privacy note:** narration text still goes to Google Translate TTS / StreamElements; set `TTS_CLOUD_ENABLED=false` to stop that.
@@ -93,7 +93,7 @@ Actions (all within semver ranges except one 0.x minor): removed unused `@aws-sd
 ## 4. Remaining risks (honest list)
 
 1. Production bucket still public until the owner flips it (SEC-02).
-2. Strict-TLS DB handshake, Upstash behaviour, and CSP enforcement are unverified live.
+2. Strict-TLS DB handshake, the rate limiter on **TiDB** (verified on MariaDB only), and CSP enforcement are unverified live. Migration `0006` must be applied before deploying.
 3. HF Space is public (SEC-11); notes/quiz/flashcard prompts do not yet carry an explicit "untrusted document" instruction and AI JSON is not validated with strict schemas (SEC-20/24).
 4. Cross-user integration tests exist but were **not executed** (need a separate test database).
 5. Free-tier AI quotas, not these limits, bound total throughput; per-user limits are a fairness/abuse control.

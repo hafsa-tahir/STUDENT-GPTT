@@ -13,8 +13,8 @@
 
 ## 1. Required configuration (before staging)
 
-1. **Vercel env vars** (Production *and* Preview): everything in `.env.example`, especially `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, optionally `ALLOWED_ORIGINS`, `RATE_LIMIT_FAIL_CLOSED=true`.
-2. **Upstash Redis**: create DB, add the two REST variables (see `SECURITY_CONFIGURATION.md` §2).
+1. **Vercel env vars** (Production *and* Preview): everything in `.env.example`, especially `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `CRON_SECRET`, optionally `ALLOWED_ORIGINS`.
+2. **Rate-limit tables (required, BEFORE deploying the code):** apply `drizzle/0006_dazzling_tenebrous.sql` with a privileged user (`pnpm db:push`). It creates `rateLimitCounters`, `rateLimitSlots`, `aiProviderQuota` (additive, no existing data touched). Set `CRON_SECRET` (≥ 16 chars) for the daily cleanup. Redis is optional (`RATE_LIMIT_BACKEND=redis`).
 3. **Database**: no schema migration is required by this change. Use a least-privilege DB user (SELECT/INSERT/UPDATE/DELETE on the app schema only; no DDL, no `GRANT`/`FILE`). Run `drizzle-kit` migrations with a separate, privileged user only from CI/local.
 4. **Supabase**: private bucket (below), RLS review, Auth settings (email confirmation, redirect URL allow-list, leaked-password protection).
 5. **GitHub**: protect `main`, require the *Security* workflow, enable Dependabot, secret scanning and push protection.
@@ -37,7 +37,7 @@ Objects created before this change may sit under keys that don't match the new `
 ## 3. Staging verification (live checks that could not be run during development)
 
 - [ ] Strict-TLS database connection on staging (`DATABASE_URL` against the real TiDB host; development network blocked DNS, so this was **not** verified live). If the provider uses a private CA, set `DB_SSL_CA`.
-- [ ] Upstash: generate a 429 on `aiChat` (11 requests in a minute) and confirm the counter is shared across two instances/regions.
+- [ ] Rate limiter on the real database: run `server/security/rateLimit.db.test.ts` against a throw-away TiDB **test** database (`TEST_DATABASE_URL=…/studentgpt_ratelimit_test`; it drops every table in it); then on staging trigger a 429 on `aiChat` (11 requests in a minute) from two browsers/regions, confirm the daily cleanup route works (`curl -H "Authorization: Bearer $CRON_SECRET" https://<staging>/api/maintenance/cleanup`), and confirm that with the tables missing an AI request answers 503 (not an unlimited success).
 - [ ] Login, logout, password reset, email confirmation, Android login.
 - [ ] Upload a normal PDF and a scanned/image PDF; confirm text extraction and Vision OCR still work; upload an `.exe` renamed `.pdf` → rejected (415).
 - [ ] Cross-user checks with two real accounts (also run `server/security/authz.integration.test.ts` against a **test** database: `TEST_DATABASE_URL=… pnpm vitest run server/security/authz.integration.test.ts`; it refuses databases whose name lacks "test").

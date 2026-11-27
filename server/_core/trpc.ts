@@ -3,7 +3,8 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
 import { GENERIC_ERROR_MESSAGE, isSafeUserMessage } from "../security/errors";
-import { rateLimitGate, BUSY_MESSAGE, RATE_LIMIT_MESSAGE } from "../security/enforce";
+import { rateLimitGate, BUSY_MESSAGE, RATE_LIMIT_MESSAGE, TOKEN_BUDGET_MESSAGE } from "../security/enforce";
+import { runWithUser } from "../security/requestContext";
 import { checkRateLimit, getClientIp, rateLimitHeaders, type PolicyName } from "../security/rateLimit";
 
 const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
@@ -77,11 +78,11 @@ export function limitedProcedure(policy: PolicyName) {
         applyRateLimitHeaders(ctx, gate.result);
         throw new TRPCError({
           code: gate.reason === "backend_unavailable" ? "SERVICE_UNAVAILABLE" : "TOO_MANY_REQUESTS",
-          message: gate.reason === "concurrency" ? BUSY_MESSAGE : RATE_LIMIT_MESSAGE,
+          message: gate.reason === "concurrency" ? BUSY_MESSAGE : gate.reason === "token_budget" ? TOKEN_BUDGET_MESSAGE : RATE_LIMIT_MESSAGE,
         });
       }
       try {
-        return await next();
+        return await runWithUser(ctx.user!.id, () => next());
       } finally {
         await gate.release();
       }

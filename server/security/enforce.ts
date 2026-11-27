@@ -3,11 +3,15 @@ import { logSecurityEvent } from "./errors";
 import { acquireConcurrency, checkRateLimit, rateLimitHeaders, type PolicyName, type RateLimitResult } from "./rateLimit";
 
 export const RATE_LIMIT_MESSAGE = "Too many requests. Please wait a moment and try again.";
+export const TOKEN_BUDGET_MESSAGE = "You have reached today's AI usage budget. It resets within 24 hours.";
+
+/** Policies that call an LLM: they also check the per-user daily AI token budget before doing any work. */
+const AI_POLICIES = new Set<PolicyName>(["aiChat", "notes", "revision", "quiz", "flashcards", "research", "askDocument", "urlSummary"]);
 export const BUSY_MESSAGE = "You already have requests in progress. Please wait for them to finish.";
 
 export type Gate =
   | { allowed: true; release: () => Promise<void> }
-  | { allowed: false; result: RateLimitResult; reason: "limit" | "backend_unavailable" | "concurrency" };
+  | { allowed: false; result: RateLimitResult; reason: "limit" | "backend_unavailable" | "concurrency" | "token_budget" };
 
 /**
  * Checks the per-window rate limits and (optionally) the per-identity concurrency limit for a policy.
@@ -16,8 +20,16 @@ export type Gate =
 export async function rateLimitGate(
   policy: PolicyName,
   identity: string,
-  options: { concurrency?: boolean; feature?: string } = {}
+  options: { concurrency?: boolean; feature?: string; tokenBudget?: boolean } = {}
 ): Promise<Gate> {
+  // Cheap read-only check of the daily AI token budget first (consumes nothing; fails closed if the backend is down).
+  if (options.tokenBudget ?? AI_POLICIES.has(policy)) {
+    const budget = await checkRateLimit({ policy: "aiTokens", identity, cost: 0 });
+    if (!budget.allowed) {
+      logSecurityEvent("rate_limited", { policy: "aiTokens", reason: budget.reason ?? "limit" });
+      return { allowed: false, result: budget, reason: budget.reason === "backend_unavailable" ? "backend_unavailable" : "token_budget" };
+    }
+  }
   const result = await checkRateLimit({ policy, identity });
   if (!result.allowed) {
     logSecurityEvent("rate_limited", {
@@ -56,7 +68,7 @@ export async function enforceHttpLimit(
   for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
   const status = gate.reason === "backend_unavailable" ? 503 : 429;
   res.status(status).json({
-    error: gate.reason === "concurrency" ? BUSY_MESSAGE : RATE_LIMIT_MESSAGE,
+    error: gate.reason === "concurrency" ? BUSY_MESSAGE : gate.reason === "token_budget" ? TOKEN_BUDGET_MESSAGE : RATE_LIMIT_MESSAGE,
     retryAfterSeconds: gate.result.retryAfterSec,
   });
   return { ok: false };

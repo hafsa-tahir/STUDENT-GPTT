@@ -11,7 +11,7 @@ Environment: Windows, Node 24, pnpm 10.4.1, vitest 2.1.9, branch `security/harde
 | `pnpm vitest run server/security` (new security suite) | **268 passed · 0 failed · 9 skipped** (9 = gated integration tests) |
 | `pnpm build` (`vite build` + 3 `esbuild` bundles) | **Success** (Vite: built, API/server/Netlify bundles written). *PowerShell reports exit code 1 because Vite writes its chunk-size warning to stderr; every step printed "Done".* |
 | `pnpm audit --prod` | **0 critical · 0 high · 26 moderate · 9 low** (was 2 / 12 / 32 / 12). See `SECURITY_AUDIT_REPORT.md` §3 |
-| Git-history secret scan (Google/Groq/OpenRouter/HF key patterns, JWTs, `mysql://user:pass@`, `.env` files) | **0 hits** across all commits; no `.env`/key/keystore file was ever committed |
+| Git-history secret scan (Google/Groq/OpenRouter/HF key patterns, JWTs, `mysql://user:pass@host`, `.env` files) | **0 hits** across all commits; no `.env`/key/keystore file was ever committed |
 | Tracked-file + built-bundle secret scan (`secrets-and-render.test.ts`) | **Pass** — only the Supabase **anon** JWT (decoded `role=anon`) is in the bundle |
 | Real-network SSRF check with the production requester (`scratch/liveChecks.ts`) | `https://example.com` allowed; `127.0.0.1`, `localhost`, `169.254.169.254`, `[::1]`, `2130706433`, `file://`, URL-with-credentials all **blocked** |
 | Read-only Supabase bucket visibility check | `studentgpt-storage` → **`public: true`** (finding SEC-02; owner action required) |
@@ -53,3 +53,26 @@ One existing test was **intentionally updated**: `auth.logout.test.ts` asserted 
 * Hugging Face custom model and provider fallbacks were not re-tested (code paths unchanged by this work).
 * Android: no APK was built or tested; manifest/config changes are unverified on a device.
 * Production: nothing was deployed or scanned.
+
+
+
+## 5. Addendum — database-backed rate limiting (replaces the Upstash-first design)
+
+Final runs after the change (branch `security/hardening`, nothing pushed or deployed):
+
+| Command | Result |
+|---|---|
+| `tsc --noEmit` | **Pass** (no errors) |
+| `pnpm build` | **Success** |
+| Full suite, **CI-like** (no `TEST_DATABASE_URL`) | 293 passed · 7 failed (the same 7 pre-existing/env-dependent tests listed in §2) · 32 skipped (database-gated) |
+| Full suite **with a local MariaDB 11.4.5** (`TEST_DATABASE_URL=mysql://root@127.0.0.1:3399/studentgpt_test`) | 323 passed · 7 failed (same 7) · 2 skipped |
+| Security suite `server/security/*` with the database | **311 passed · 0 failed · 0 skipped** |
+
+What the real database added to the evidence:
+
+* `server/security/rateLimit.db.test.ts` (24 tests) applies all drizzle migrations `0000`–`0006` to MariaDB and proves: exactly 50 of 400 concurrent requests admitted across 4 independent connection pools; two-window all-or-nothing; token-cost budgets; atomic `add()`; concurrency slots (60 concurrent acquirers, max 2 → 2 winners; idempotent/token-scoped release; expired-lease reclaim); cleanup; provider-quota atomicity and cooldowns; fail-closed (expensive) / fail-open (cheap); no in-memory fallback; retention cleanup of `aiRequests`, `usageCounters`, `aiProviderQuota`.
+* **The cross-user integration tests (`authz.integration.test.ts`) were executed for the first time** (they were skipped before for lack of a database). They found one real inconsistency, now fixed: `notes.deleteRevisionGuide` silently returned `{ success: true }` when the guide belonged to someone else (it deleted nothing — the query was already scoped by `userId` — but it never reported "not found"). It now verifies ownership first and throws; the test also asserts the victim's data is still intact. All 9 cross-user tests pass.
+* Live smoke of the **built server** on the database backend: 75 anonymous requests → the 61st got **HTTP 429** with `Retry-After`, and `rateLimitCounters` held exactly one row (`ipUnauthenticated`, count **60**, 64-char hashed key) — i.e. denied requests did not consume quota. With the tables **not migrated** and auto-migrate off, anonymous (cheap) requests kept working and the server logged `rate_limit_backend_error … apply drizzle migration 0006 before deploying`; expensive policies fail closed (covered by the facade tests; they require a session, so they can't be hit anonymously over HTTP).
+* `providerQuota.test.ts` (5 tests): `llm.ts` tracks usage, writes a shared cooldown on 429 and fails over immediately on a long `Retry-After`, cooling providers are tried last (never dropped), a failing database never breaks an AI answer, token usage is charged to the calling user's daily budget.
+
+**Still not verified:** the limiter on **TiDB** (all of the above ran on MariaDB 11.4.5, a MySQL-compatible server) — run `server/security/rateLimit.db.test.ts` against a throw-away TiDB *test* database before production (see `RATE_LIMITING_DESIGN.md` §3).
