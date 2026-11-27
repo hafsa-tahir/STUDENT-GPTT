@@ -125,12 +125,21 @@ describe('checkRateLimit (redis)', () => {
 });
 
 describe('backend failures (no in-memory fallback)', () => {
-  it('Redis down: EXPENSIVE policies fail closed, cheap policies fail open - never an in-process counter', async () => {
+  it('Redis down: EXPENSIVE policies fail closed; cheap policies drop to a strict degraded cap (never unlimited)', async () => {
     useRedis(); const r = fakeUpstash(); r.state.down = true;
     for (let i = 0; i < 15; i++) {
       expect(await checkRateLimit({ policy: 'aiChat', identity: 'u', fetchImpl: r.fetchImpl })).toMatchObject({ allowed: false, reason: 'backend_unavailable', retryAfterSec: 30 });
     }
-    expect((await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl })).allowed).toBe(true);
+    let api = 0, ip = 0, auth = 0;
+    for (let i = 0; i < 300; i++) {
+      if ((await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl })).allowed) api++;
+      if ((await checkRateLimit({ policy: 'ipUnauthenticated', identity: 'ip:1.2.3.4', fetchImpl: r.fetchImpl })).allowed) ip++;
+      if ((await checkRateLimit({ policy: 'auth', identity: 'ip:1.2.3.4', fetchImpl: r.fetchImpl })).allowed) auth++;
+    }
+    // exactly a fraction of the normal limits (api 120/min -> 30, ipUnauthenticated 60/min -> 15, auth 10/15min -> 5)
+    expect(api).toBe(30); expect(ip).toBe(15); expect(auth).toBe(5);
+    // a different identity still gets service (degraded mode is per identity, not a global lockout)
+    expect((await checkRateLimit({ policy: 'api', identity: 'someone-else', fetchImpl: r.fetchImpl })).allowed).toBe(true);
   });
 
   it('Redis non-200 also fails closed for expensive policies', async () => {

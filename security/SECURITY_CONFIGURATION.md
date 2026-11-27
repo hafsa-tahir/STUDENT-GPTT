@@ -109,3 +109,16 @@ Sent by Express (`server/security/http.ts`) **and** by Vercel (`vercel.json`) so
 * Hugging Face: make the Space private and set `HF_TOKEN` (see risk SEC-11).
 * GitHub: enable branch protection, Dependabot alerts, secret scanning + push protection, and require the **Security** workflow on pull requests.
 
+## 9. Added in the final hardening pass
+
+| Variable | Where | Purpose |
+|---|---|---|
+| `AI_PROVIDER_LIMITS` | Vercel (optional) | JSON daily caps enforced **before** each provider call, e.g. `{"gemini:*":{"rpd":1400},"groq:openai/gpt-oss-20b":{"rpd":900,"tpd":180000},"groq:openai/gpt-oss-120b":null}` (`null` removes a built-in default). Built-in defaults: the two Groq gpt-oss models at 950 requests / 190,000 tokens per UTC day. |
+| `HF_SPACE_API_SECRET` | Vercel | Shared secret sent to the Hugging Face Space as its 4th input; must equal the Space secret `STUDENTGPT_API_SECRET`. Set it only **after** the updated Space is deployed. |
+| `STUDENTGPT_API_SECRET` | Hugging Face Space secret | Enables request authentication in `app.py`. |
+| `CLEANUP_TIME_BUDGET_MS` | Vercel (optional) | Time budget of the daily cleanup (default 8000). |
+| `CRON_SECRET` | Vercel **Production** (and Preview for manual tests) | = 16 chars; enables `GET /api/maintenance/cleanup`. |
+| `RUN_LIVE_CREDENTIAL_TESTS=1`, `RUN_FLUTLAB_IMPORT_CHECK=1` | local shell only | opt-in live checks (never in CI) |
+| `TEST_DATABASE_URL`, `TEST_DATABASE_CONFIRM_DROP` | local shell / CI only | throw-away **test** database for `pnpm test:db`; the DB name must end with `_test` and the confirm value must equal it. **Never** set them in Vercel. |
+
+Behaviour summary: expensive AI/upload/search/TTS endpoints fail **closed** (503) when the limiter database is unavailable; `api`, anonymous and `auth` limits drop to a strict per-instance cap (25 % / 25 % / 50 % of normal); provider caps fail open on a database error only (per-user limits remain closed); every LLM call carries the untrusted-content security rule and delimited documents; AI JSON is bounded and validated.

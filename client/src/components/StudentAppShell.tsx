@@ -79,6 +79,7 @@ export function StudentAppShell({ children }: { children: React.ReactNode }) {
             {/* Brand Logo */}
             <Link
               href="/"
+              aria-label="StudentGPT home"
               onClick={() => setMobileMenuOpen(false)}
               className="flex items-center gap-2.5 shrink-0"
             >

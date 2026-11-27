@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const selectedLogo = "/manus-storage/studentgpt-logo-option-1_b720cde2.png";
+// The logo is a public static vector asset (private /manus-storage/* now requires auth).
+const selectedLogo = "/logo.svg";
 const projectFile = (...parts: string[]) => readFileSync(resolve(process.cwd(), ...parts), "utf8");
 
 describe("selected StudentGPT logo branding", () => {
@@ -13,7 +14,7 @@ describe("selected StudentGPT logo branding", () => {
 
     expect(shell).toContain(selectedLogo);
     expect(shell).toContain('aria-label="StudentGPT home"');
-    expect(shell).toContain("Home</Link>");
+    expect(shell).toContain('href="/"');
     expect(login).toContain(selectedLogo);
     expect(documentHead).toContain(selectedLogo);
   });

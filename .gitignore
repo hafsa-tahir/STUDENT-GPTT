@@ -129,3 +129,6 @@ model-training/studentgpt_lora_model/tokenizer.json
 keystore.properties
 android/local.properties
 *.p12
+
+__pycache__/
+*.pyc

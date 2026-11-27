@@ -8,8 +8,8 @@ import {
 /**
  * Rate limiting facade. Backends (see rateLimitStores.ts, security/RATE_LIMITING_DESIGN.md):
  *   database (default in production) | redis (optional, RATE_LIMIT_BACKEND=redis) | memory (dev/tests only).
- * Production NEVER uses in-memory counters. When the backend is unavailable, EXPENSIVE policies fail closed (503);
- * cheap policies fail open (the app itself needs the same database).
+ * Production NEVER uses in-memory counters for quota. When the backend is unavailable, EXPENSIVE policies fail closed (503);
+ * cheap policies drop to a strict per-instance degraded cap (a fraction of the normal limit, see degradedDecision).
  */
 
 export type PolicyName =
@@ -139,6 +139,23 @@ const unavailable = (policy: Policy): RateLimitResult => ({
 });
 
 /**
+ * DEGRADED MODE (cheap policies only, and only while the shared backend errors). Failing fully open would let an
+ * attacker who can make the limiter database fail (or who simply waits for an outage) hammer login and the API without
+ * limit; failing fully closed would lock every student out of login. Compromise: a per-instance emergency counter with
+ * a FRACTION of the normal limit. It can only ever make the policy stricter than normal - never looser - and it is not
+ * used in normal operation, so it does not weaken "production never uses in-memory counters" for quota enforcement.
+ */
+const DEGRADED_FRACTION: Partial<Record<PolicyName, number>> = { api: 0.25, ipUnauthenticated: 0.25, auth: 0.5 };
+const degradedStore = new MemoryStore();
+
+async function degradedDecision(name: PolicyName, policy: Policy, identity: string): Promise<RateLimitResult> {
+  const fraction = DEGRADED_FRACTION[name] ?? 0.25;
+  const windows = policy.windows.map(win => ({ ...win, limit: Math.max(1, Math.floor(win.limit * fraction)) }));
+  const outcome = await degradedStore.consume({ policy: `degraded:${name}`, identityHash: hashId(identity), windows, cost: 1 });
+  return { ...outcome, reason: outcome.allowed ? undefined : 'limit' };
+}
+
+/**
  * Atomically checks (and consumes) quota for every window of the policy; all-or-nothing, denied requests never consume.
  * `cost` = units to consume (default 1). `cost: 0` only checks.
  */
@@ -155,7 +172,7 @@ export async function checkRateLimit(opts: Opts & { cost?: number }): Promise<Ra
   } catch (error) {
     logBackendFailure(error);
     if (policy.expensive) return unavailable(policy); // fail CLOSED for expensive endpoints
-    return { allowed: true, retryAfterSec: 0, limit: policy.windows[0].limit, remaining: -1 }; // cheap policies fail open
+    return degradedDecision(opts.policy, policy, opts.identity); // cheap policies: strict emergency cap, never unlimited
   }
 }
 
@@ -230,6 +247,7 @@ export function rateLimitHeaders(result: RateLimitResult): Record<'Retry-After' 
 
 export function __resetRateLimitForTests(): void {
   memoryStore.reset();
+  degradedStore.reset();
   overrideStore = null;
   databaseStore = null;
   executorOverride = null;

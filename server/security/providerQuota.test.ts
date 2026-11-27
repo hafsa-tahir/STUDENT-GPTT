@@ -16,10 +16,19 @@ const saved: Record<string, string | undefined> = {};
 function fakeDatabase() {
   const writes: { sql: string; params: unknown[] }[] = [];
   const cooldowns = new Map<string, number>(); // providerKey -> cooldownUntil (unix seconds)
+  const exhausted = new Set<string>(); // providers whose daily cap is already used up (the conditional UPDATE matches 0 rows)
+  const reservations: string[] = [];
   const exec: SqlExecutor = {
     async run(sql, params = []) {
       const s = sql.replace(/\s+/g, " ");
       if (/^CREATE TABLE/i.test(s)) return { affectedRows: 0, rows: [] };
+      if (/^INSERT IGNORE INTO `aiProviderQuota`/i.test(s)) return { affectedRows: 1, rows: [] };
+      if (/^UPDATE `aiProviderQuota` SET `requests` = `requests` \+ 1/i.test(s)) {
+        if (exhausted.has(String(params[0]))) return { affectedRows: 0, rows: [] };
+        reservations.push(String(params[0]));
+        return { affectedRows: 1, rows: [] };
+      }
+      if (/^SELECT `requests` FROM `aiProviderQuota`/i.test(s)) return { affectedRows: 0, rows: [{ requests: 950 }] };
       if (/^SELECT `providerKey`, MAX\(`cooldownUntil`\)/i.test(s)) {
         const now = Math.floor(Date.now() / 1000);
         return { affectedRows: 0, rows: [...cooldowns].filter(([, until]) => until > now).map(([providerKey, cu]) => ({ providerKey, cu })) };
@@ -32,7 +41,7 @@ function fakeDatabase() {
       return { affectedRows: 1, rows: [] };
     },
   };
-  return { exec, writes, cooldowns };
+  return { exec, writes, cooldowns, exhausted, reservations };
 }
 
 const ok = (model: string) => new Response(JSON.stringify({
@@ -91,6 +100,35 @@ describe("AI provider quota integration", () => {
     // 12 tokens charged to user 5; the daily budget in this test is 10 -> the pre-check now denies
     expect(await rl.checkRateLimit({ policy: "aiTokens", identity: "u:5", cost: 0 })).toMatchObject({ allowed: false });
     expect((await rl.checkRateLimit({ policy: "aiTokens", identity: "u:6", cost: 0 })).allowed).toBe(true);
+  });
+
+  it("ENFORCEMENT: a provider at its daily cap is never called (reservation happens BEFORE the external request)", async () => {
+    const db = fakeDatabase();
+    db.exhausted.add("groq:openai/gpt-oss-20b");
+    const { llm } = await load(db);
+    const order: string[] = [];
+    const fetchSpy = mockFetch(order, model => ok(model));
+    const result = await llm.invokeLLM({ messages: [{ role: "user", content: "capped prompt" }], maxTokens: 50 });
+    expect(result.choices[0].message.content).toBe("hello");
+    expect(order).not.toContain("openai/gpt-oss-20b"); // zero requests reached the capped provider
+    expect(order[0]).toBe("qwen/qwen3.8-27b");
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it("ENFORCEMENT: reservation is made before the call; a reserved call's usage is settled, not double counted", async () => {
+    const db = fakeDatabase();
+    const { llm } = await load(db);
+    const order: string[] = [];
+    let reservedBeforeFetch = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).includes(".hf.space")) return new Response("down", { status: 503 });
+      reservedBeforeFetch = db.reservations.includes("groq:openai/gpt-oss-20b");
+      order.push((JSON.parse(String(init?.body ?? "{}")) as { model?: string }).model ?? "");
+      return ok("openai/gpt-oss-20b");
+    });
+    await llm.invokeLLM({ messages: [{ role: "user", content: "reserve prompt" }], maxTokens: 50 });
+    expect(reservedBeforeFetch).toBe(true);
+    expect(db.writes.some(w => /`requests` = `requests` \+ 1/.test(w.sql) && /INSERT INTO/.test(w.sql) && w.params[0] === "groq:openai/gpt-oss-20b")).toBe(false);
   });
 
   it("another instance (fresh cache, same database) skips the cooling provider", async () => {

@@ -341,7 +341,9 @@ export function createExpressApp() {
       return res.status(401).json({ error: "Unauthorized." });
     }
     try {
-      return res.json({ ok: true, deleted: await runCleanup(sharedSqlExecutor) });
+      const budget = Number(process.env.CLEANUP_TIME_BUDGET_MS);
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ ok: true, deleted: await runCleanup(sharedSqlExecutor, { timeBudgetMs: Number.isFinite(budget) && budget > 0 ? budget : 8000 }) });
     } catch (error) {
       logInternalError(error, { requestId: (req as Request & { requestId?: string }).requestId, where: "cleanup" });
       return res.status(500).json({ error: "Cleanup failed." });

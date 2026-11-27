@@ -8,12 +8,12 @@ Legend for **Status**: ✅ fixed & tested · 🟡 fixed in code, live verificati
 
 | Severity | Found | Fixed in code | Needs live verification / owner action |
 |---|---|---|---|
-| Critical | 3 | 3 | 1 (bucket still public in production) |
-| High | 9 | 8 (SEC-11, the public HF Space, is not code-fixable here) | 4 (DB TLS live, Redis live, CSP/Space, bucket) |
-| Medium | 12 | 11 (SEC-24 strict AI-JSON schemas remain; SEC-20 partial) | 3 |
+| Critical | 3 | 3 | 0 (bucket verified private) |
+| High | 9 | 9 in code | 3 owner actions: SEC-11 (redeploy Space + secrets), SEC-06 TiDB run, CSP enforcement |
+| Medium | 16 | 16 in code | 1 owner action (SEC-32 least-privilege DB user) |
 | Low | 4 | 2 | 2 (accepted/not changed) |
 | Informational | 2 | – | – |
-| **Total** | **30** | | |
+| **Total** | **34** | | |
 
 Dependencies (separate): `pnpm audit --prod` went from **2 critical / 12 high / 32 moderate / 12 low** to **0 critical / 0 high / 26 moderate / 9 low** (see §3).
 
@@ -22,16 +22,16 @@ Dependencies (separate): `pnpm audit --prod` went from **2 critical / 12 high / 
 | ID | Sev | Finding | Affected | Status |
 |---|---|---|---|---|
 | SEC-01 | Critical | **SSRF**: `summarizeSourceUrl()` fetched any user URL server-side (loopback, private nets, cloud metadata, redirects, no size/time limits) | `server/researchService.ts` | ✅ |
-| SEC-02 | Critical | **Private documents served via public URLs**: `getPublicUrl()` used for "signed" URLs; live bucket `studentgpt-storage` reports `public: true` | `server/storage.ts`, `documentService.ts`, `researchService.ts` | 🟡🔴 code fixed; **bucket must be set private** |
+| SEC-02 | Critical | **Private documents served via public URLs**: `getPublicUrl()` used for "signed" URLs; live bucket `studentgpt-storage` reports `public: true` | `server/storage.ts`, `documentService.ts`, `researchService.ts` | ? code fixed; **bucket verified private on 2026-11-27** (`getBucket ? public:false`, read-only check) |
 | SEC-03 | Critical | **Unauthenticated `/manus-storage/*` proxy** with path traversal into local files (`path.join(dir, key)` + `sendFile`), public caching, redirect to public URL | `server/_core/storageProxy.ts` | ✅ |
 | SEC-04 | High | **CORS reflected any Origin with credentials**, wildcard fallback | `server/app.ts` | ✅ |
-| SEC-05 | High | **DB TLS certificate verification disabled** (`rejectUnauthorized:false`), unbounded pool queue | `server/db.ts` | 🟡 live strict-TLS test blocked by local DNS |
-| SEC-06 | High | **No rate limiting** on AI/upload/TTS/URL endpoints; chat counter was read-modify-write (racy) and monthly cap raised to 1,000,000 | routers, `app.ts`, `chatService.ts` | 🟡 fixed with a **database-backed** limiter (atomic, fail-closed, no in-memory counters in production; Redis optional) and tested against a real MariaDB; a TiDB run is still required — see [RATE_LIMITING_DESIGN.md](RATE_LIMITING_DESIGN.md) |
+| SEC-05 | High | **DB TLS certificate verification disabled** (`rejectUnauthorized:false`), unbounded pool queue | `server/db.ts` | ? strict TLS verified live against the real TiDB (v8.5.3) on 2026-11-27 |
+| SEC-06 | High | **No rate limiting** on AI/upload/TTS/URL endpoints; chat counter was read-modify-write (racy) and monthly cap raised to 1,000,000 | routers, `app.ts`, `chatService.ts` | ?? fixed with a **database-backed** limiter: atomic, fail-closed for expensive endpoints, strict degraded cap for cheap ones, provider quotas reserved **before** inference. Tested on real MariaDB 11.4 + (CI) MySQL 8; **TiDB run still required** � [TIDB_TEST_DATABASE.md](TIDB_TEST_DATABASE.md), [RATE_LIMITING_DESIGN.md](RATE_LIMITING_DESIGN.md) |
 | SEC-07 | High | **Unauthenticated `/api/tts`** (GET, text in URL → logs/proxies), forwards to third parties, `Cache-Control: public`, unbounded buffering | `server/app.ts` | ✅ |
 | SEC-08 | High | **Excessive body limits** (50 MB JSON/urlencoded globally, 25 MB raw, unbounded `for await (chunk of req)`) | `server/app.ts` | ✅ |
 | SEC-09 | High | **Stored XSS vector**: research source URLs validated with `z.string().url()` (accepts `javascript:`) and rendered in `<a href>` | `routers.ts`, `client/.../Research.tsx` | ✅ |
 | SEC-10 | High | **Internal error leakage**: raw `error.message` (SQL, provider bodies, paths) returned to clients; auth failure reasons (`Auth Error: …`) sent to client; 404 reflected request path; Express handler returned `err.message` | `routers.ts`, `_core/trpc.ts`, `app.ts` | ✅ |
-| SEC-11 | High | **Hugging Face Space is public/unauthenticated** — anyone can spend its GPU quota or send arbitrary prompts | `model-training/hf-space/app.py` | 🔴 make Space private + `HF_TOKEN` |
+| SEC-11 | High | **Hugging Face Space is public/unauthenticated** — anyone can spend its GPU quota or send arbitrary prompts | `model-training/hf-space/app.py` | ?? code now supports Space authentication (shared secret `STUDENTGPT_API_SECRET` ? `HF_SPACE_API_SECRET`, hmac-verified, input-size cap). ?? owner must redeploy the Space files and set both secrets (see checklist) |
 | SEC-12 | High | Vulnerable runtime dependencies (see §3) incl. critical `proxy-addr` (IP spoofing; relevant to rate-limit client IP) | `package.json` | ✅ (0 critical/high now) |
 | SEC-13 | Medium | **IDOR on parent references**: upload `subjectId`, `updateDocumentSubject`, `recordActiveStudyTime.subjectId` accepted another user's subject id | `documentService.ts`, `db.ts` | ✅ |
 | SEC-14 | Medium | Missing security headers (CSP, HSTS, nosniff, frame-ancestors, Referrer/Permissions-Policy), `X-Powered-By` | `app.ts`, `vercel.json` | 🟡 CSP is Report-Only until verified in a browser |
@@ -40,17 +40,21 @@ Dependencies (separate): `pnpm audit --prod` went from **2 critical / 12 high / 
 | SEC-17 | Medium | File upload: extension/MIME trusted, non-PDF silently replaced by a placeholder PDF, no page/text/image caps, no parse timeout, raw parser error text stored | `documentService.ts`, `app.ts` | ✅ |
 | SEC-18 | Medium | **No silent local-disk fallback is acceptable in prod**: uploads fell back to ephemeral `/tmp` and still "succeeded"; objects were `upsert:true` (replaceable) | `server/storage.ts` | ✅ |
 | SEC-19 | Medium | Deleting a document removed DB rows but **left the stored file** | `documentService.ts` | ✅ |
-| SEC-20 | Medium | Unbounded chat history sent to LLM; document excerpts given to the model without an "untrusted data" instruction (prompt injection) | `chatService.ts` | ✅ chat; 🟡 notes/quiz/flashcard prompts unchanged (see risks) |
+| SEC-20 | Medium | Unbounded chat history sent to LLM; document excerpts given to the model without an "untrusted data" instruction (prompt injection) | `chatService.ts` | ? untrusted-content delimiters + a fixed security rule on every LLM call (notes, revision, quiz, flashcards, document Q&A, chat, research) |
 | SEC-21 | Medium | CI deploy workflow exposed `SUPABASE_SERVICE_ROLE_KEY` to the build step; actions pinned to mutable tags | `.github/workflows/deploy.yml` | ✅ key removed from build; new workflow uses commit-pinned actions. `deploy.yml` actions still tag-pinned and it still auto-deploys to Netlify on every push to `main` (pre-existing; owner decision) |
 | SEC-22 | Medium | Android: `cleartext: true`, `allowBackup=true`, no explicit mixed-content/debug settings | `capacitor.config.json`, `AndroidManifest.xml` | ✅ |
 | SEC-23 | Medium | "View document" anchors pointed at an authenticated endpoint **without** an Authorization header (cannot work with Bearer auth) | `Documents.tsx`, `SubjectActivityModal.tsx` | ✅ replaced with authenticated signed-URL open |
-| SEC-24 | Medium | LLM JSON outputs are parsed leniently (`safeParseJSON` + coercion), not validated against strict server schemas everywhere | `server/_core/llm.ts`, services | 🔴 remaining (no output controls SQL/paths/commands; rendering is escaped) |
+| SEC-24 | Medium | LLM JSON outputs are parsed leniently (`safeParseJSON` + coercion), not validated against strict server schemas everywhere | `server/_core/llm.ts`, services | ? output bounded & sanitised in `safeParseJSON` (size, depth, breadth, prototype-pollution keys); quiz and flashcards validated with strict zod schemas (invalid items dropped, correct answer must be one of 4 distinct options); other features normalised by existing typed normalisers on top of the bounded data |
 | SEC-25 | Low | Session cookie `SameSite=None` (legacy OAuth cookie; API uses Bearer tokens, so no CSRF surface) | `_core/cookies.ts` | ✅ Lax + forced Secure in prod (existing logout test updated accordingly) |
 | SEC-26 | Low | Mass-assignment risk on profile update (spread of validated input) | `db.ts` | ✅ explicit allow-list |
 | SEC-27 | Low | Android `<access origin="*"/>` (Cordova whitelist) and FileProvider `external-path path="."` | `res/xml/*.xml` | ⚪ not changed — cannot be regression-tested here; recommend narrowing |
-| SEC-28 | Low | `*.secrets.test.ts` call live provider APIs with real keys and fail without them | `server/*.secrets.test.ts` | ⚪ pre-existing; excluded from the CI workflow |
+| SEC-28 | Low | `*.secrets.test.ts` call live provider APIs with real keys and fail without them | `server/*.secrets.test.ts` | ? live-credential tests are now explicit opt-in (`RUN_LIVE_CREDENTIAL_TESTS=1`) instead of failing |
 | SEC-29 | Info | Supabase **anon** key is embedded in the frontend bundle (verified `role=anon`; public by design). No service-role key in bundle | `dist/public/assets` | ⚪ |
 | SEC-30 | Info | Supabase session tokens live in `localStorage` (supabase-js default): any future XSS could read them | client | ⚪ mitigated by escaping/CSP; consider PKCE + httpOnly cookies later |
+| SEC-31 | Medium | **`.vercelignore` did not exclude `.env`** � the Vercel CLI only ignores `.env.local`/`.env.*.local` by default, so a CLI deploy could upload the local `.env` with real keys; the working copy also dropped the `android`, `uploads`, `dist`, `.vercel`, `.tools` exclusions (more files, local uploads shipped) | `.vercelignore` | ? hardened (see �5) |
+| SEC-32 | Medium | **Runtime DB user has administrator privileges** (`CREATE, DROP, ALTER, SUPER, CREATE USER, FILE, �` observed read-only via `SHOW GRANTS`) � an SQL-injection or leaked `DATABASE_URL` could drop tables or create users | TiDB account | ?? create `SELECT/INSERT/UPDATE/DELETE`-only user ([TIDB_TEST_DATABASE.md](TIDB_TEST_DATABASE.md) �5) |
+| SEC-33 | Medium | **AI provider quotas were only recorded after the call**, so a burst could still exhaust a free provider quota | `server/_core/llm.ts` | ? atomic reservation before every capped provider call (100 concurrent / cap 10 ? exactly 10 on a real DB) |
+| SEC-34 | Medium | **Cheap limits (`api`, anonymous, `auth`) failed fully open** when the limiter database errored ? unlimited login/API attempts during an outage or induced failure | `server/security/rateLimit.ts` | ? strict per-instance degraded cap (25 % / 50 % of normal) |
 
 ## 2. Details for Critical/High items
 
@@ -79,7 +83,7 @@ Originally an Upstash-only design with an in-memory fallback; replaced with a **
 Authenticated `POST`, 300-char cap, per-user limit, fixed provider hosts, `redirect:'error'`, audio content-type check, 2 MB streaming cap, `Cache-Control: private, no-store`, GET removed, client updated (blob playback; browser SpeechSynthesis path untouched). **Privacy note:** narration text still goes to Google Translate TTS / StreamElements; set `TTS_CLOUD_ENABLED=false` to stop that.
 
 ### SEC-11 Hugging Face Space
-`model-training/hf-space/app.py` exposes an unauthenticated public Gradio API. The Space is also what the app calls first. Risk: abuse of your ZeroGPU quota and a free LLM endpoint. Not changed (requires changing the Space itself). Recommended: private Space + `HF_TOKEN` (already supported by the server).
+`model-training/hf-space/app.py` exposed an unauthenticated public Gradio API; the Space is also what the app calls first. **Code change (this pass):** `predict()` now takes a 4th hidden input `api_secret` and verifies it with `hmac.compare_digest` (`auth.py`, unit-tested with `python model-training/hf-space/test_auth.py`) against the Space secret `STUDENTGPT_API_SECRET`; prompts over 60,000 characters are rejected before any GPU time is used. The server (`callGradioZeroGpuSpace`) sends `HF_SPACE_API_SECRET` as that 4th input only when it is configured (so the order matters: **redeploy the Space first**, then set the server variable) and keeps sending `HF_TOKEN` as the bearer token. Remaining owner action: upload `app.py` + `auth.py`, add the Space secret, set the Vercel variables, optionally make the Space private. Not testable here without deploying to Hugging Face.
 
 ## 3. Dependency audit (`pnpm audit --prod`)
 
@@ -90,15 +94,22 @@ Authenticated `POST`, 300-char cap, per-user limit, fixed provider hosts, `redir
 
 Actions (all within semver ranges except one 0.x minor): removed unused `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner` (no source imports; eliminated critical `fast-xml-parser`); `drizzle-orm` 0.44.6 → 0.45.4 (SQL-identifier escaping fix), `mysql2` → 3.24.x (auth-plugin downgrade fix), `express` 4.21.2 → 4.22.3, `axios` → 1.21.x, `zod` → 4.6.x, `@trpc/*` → 11.31.x, `@capacitor/cli` → 8.6.x, `nanoid` → 5.1.16, plus `pnpm.overrides` for `proxy-addr ^2.0.8`, `lodash`/`lodash-es ^4.18.0`, `brace-expansion@^5 → ^5.0.11`. **Risk:** the drizzle/mysql2/trpc bumps are type-checked, unit-tested and build cleanly, but database behaviour could not be exercised live — verify on staging. Remaining moderate/low findings are mostly dev/CLI tooling (Capacitor CLI chain) and were left to avoid risky major bumps; re-check in CI. Express 5 (`5.x`) and `@trpc/react-query` deprecation notice (migration to `@trpc/tanstack-react-query`) were deliberately **not** adopted.
 
-## 4. Remaining risks (honest list)
+## 4. Remaining risks (honest list, final)
 
-1. Production bucket still public until the owner flips it (SEC-02).
-2. Strict-TLS DB handshake, the rate limiter on **TiDB** (verified on MariaDB only), and CSP enforcement are unverified live. Migration `0006` must be applied before deploying.
-3. HF Space is public (SEC-11); notes/quiz/flashcard prompts do not yet carry an explicit "untrusted document" instruction and AI JSON is not validated with strict schemas (SEC-20/24).
-4. Cross-user integration tests exist but were **not executed** (need a separate test database).
-5. Free-tier AI quotas, not these limits, bound total throughput; per-user limits are a fairness/abuse control.
-6. Android: `<access origin="*"/>` and a broad FileProvider path remain; no APK built or tested.
-7. `deploy.yml` (Netlify) still auto-deploys on every push to `main` with tag-pinned actions.
+1. **TiDB execution of the DB test suite** (`pnpm test:db`) has not been done � needs a throw-away TiDB database ([TIDB_TEST_DATABASE.md](TIDB_TEST_DATABASE.md)). Verified live read-only instead: strict TLS, TiDB v8.5.3, pessimistic mode, all SQL functions used.
+2. **Migration 0006 is not applied in production** (read-only check: `__drizzle_migrations` holds 0000�0005). Apply it **before** deploying, otherwise expensive endpoints answer 503.
+3. **`CRON_SECRET` must be set for the Production environment** (Preview alone is not enough: Vercel only runs cron jobs on production deployments).
+4. HF Space still public until the owner redeploys it with the secret (SEC-11). Prompt-injection controls reduce but cannot eliminate model manipulation; the model has no tools and every output is bounded/validated/escaped.
+5. SEC-32: runtime DB user has administrator rights.
+6. CSP is Report-Only until verified in browsers/WebView; Android `<access origin="*"/>` + broad FileProvider path unchanged; no APK built/tested.
+7. `deploy.yml` (Netlify) auto-deploys every push to `main` with tag-pinned actions.
 8. Tokens in `localStorage` (SEC-30).
-9. Functional regression was verified only at HTTP/unit level and by build, not by a logged-in browser session.
+9. Functional regression verified at unit/HTTP/build level and by a mocked-network flow, **not** by a logged-in browser session.
+10. RU consumption on TiDB is an estimate (10�20 % of the free quota at 6,000 AI requests/day), not a measurement.
+11. Free-tier AI quotas bound total throughput; Gemini/OpenRouter have no built-in caps (configure `AI_PROVIDER_LIMITS` if needed).
 
+## 5. `.vercelignore` review
+
+* HEAD version: excluded `**/node_modules .git .vercel .tools .manus-logs android uploads dist` + model weights. The uncommitted working copy replaced `**/node_modules` by `node_modules` (nested ones would be uploaded) and removed `.vercel .tools .manus-logs android uploads dist`: uploads more than 15,000 files (an earlier deploy failed on that limit), ships the local `uploads/` folder and a stale `dist/`.
+* Neither version excluded `.env`: the Vercel CLI's built-in ignore list covers only `.env.local` / `.env.*.local`, so `vercel deploy` from this machine would have uploaded the real `.env`.
+* Result: the file is now the HEAD list **plus** `scratch`, `.env`, `.env.*` (but `!.env.example`), `*.pem`, `*.key`, `*.log`. The previous working-copy version was saved to `scratch/vercelignore.user-edit.bak` (git-ignored) in case you intended one of the removals.

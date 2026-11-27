@@ -2,6 +2,8 @@ import { and, asc, eq } from "drizzle-orm";
 import { attemptAnswers, documentChunks, documents, flashcardReviews, flashcards, quizAttempts, quizQuestions, quizzes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
+import { validateFlashcards, validateQuizQuestions } from "./security/aiJson";
+import { wrapUntrusted } from "./security/promptSafety";
 
 function dbOrThrow<T>(db: T | null): T { if (!db) throw new Error("The database connection is not available."); return db; }
 function text(value: unknown) { return typeof value === "string" ? value : ""; }
@@ -40,7 +42,7 @@ async function studySource(userId: number, topic: string, documentId?: number, s
     ].join("\n\n---\n\n");
   }
 
-  return `STRICT SOURCE BOUNDING: Generate questions ONLY from this exact document. Do NOT use any other topic or outside subject.\nDocument: ${document[0].originalName} (${cleanDocName})\nRequested scope: ${cleanScope}\n\n${sampledText}`;
+  return `STRICT SOURCE BOUNDING: Generate questions ONLY from this exact document. Do NOT use any other topic or outside subject.\nDocument: ${document[0].originalName} (${cleanDocName})\nRequested scope: ${cleanScope}\n\n${wrapUntrusted(sampledText, "DOCUMENT")}`;
 }
 
 function normalizeQuizQuestions(raw: unknown) {
@@ -60,13 +62,13 @@ function normalizeQuizQuestions(raw: unknown) {
               ? obj.results 
               : (Array.isArray(obj.quiz_questions) ? obj.quiz_questions : []))))));
 
-  const questions: Array<{ prompt: string; options: string[]; correctAnswer: string; explanation: string }> = [];
+  const candidates: unknown[] = [];
 
   for (const item of rawList) {
     if (item && typeof item === "object") {
       const prompt = typeof item.prompt === "string" && item.prompt.trim()
         ? item.prompt
-        : (typeof item.question === "string" && item.question.trim() ? item.question : "Quiz question prompt");
+        : (typeof item.question === "string" ? item.question : "");
       
       let options: string[] = [];
       if (Array.isArray(item.options)) {
@@ -75,25 +77,20 @@ function normalizeQuizQuestions(raw: unknown) {
         options = item.choices.map((c: unknown) => String(c));
       }
 
-      if (options.length < 4) {
-        options = [...options, "Option A", "Option B", "Option C", "Option D"].slice(0, 4);
-      } else if (options.length > 4) {
-        options = options.slice(0, 4);
-      }
-
       const correctAnswer = typeof item.correctAnswer === "string" && item.correctAnswer.trim()
         ? item.correctAnswer
-        : (typeof item.answer === "string" && item.answer.trim() ? item.answer : options[0]);
+        : (typeof item.answer === "string" ? item.answer : "");
 
       const explanation = typeof item.explanation === "string" && item.explanation.trim()
         ? item.explanation
         : (typeof item.reason === "string" && item.reason.trim() ? item.reason : "Correct answer based on study source.");
 
-      questions.push({ prompt, options, correctAnswer, explanation });
+      candidates.push({ prompt, options, correctAnswer, explanation });
     }
   }
 
-  return questions;
+  // Strict validation: bounded strings, 4 distinct options, correct answer must be one of them. Invalid items are dropped.
+  return validateQuizQuestions(candidates);
 }
 
 function normalizeFlashcards(raw: unknown) {
@@ -101,15 +98,15 @@ function normalizeFlashcards(raw: unknown) {
   const obj = raw as Record<string, any>;
   const rawList = Array.isArray(obj) ? obj : (Array.isArray(obj.cards) ? obj.cards : (Array.isArray(obj.flashcards) ? obj.flashcards : []));
 
-  const cards: Array<{ front: string; back: string }> = [];
+  const candidates: unknown[] = [];
   for (const item of rawList) {
     if (item && typeof item === "object") {
-      const front = typeof item.front === "string" && item.front.trim() ? item.front : (typeof item.question === "string" ? item.question : "Flashcard question");
-      const back = typeof item.back === "string" && item.back.trim() ? item.back : (typeof item.answer === "string" ? item.answer : "Flashcard answer");
-      cards.push({ front, back });
+      const front = typeof item.front === "string" && item.front.trim() ? item.front : (typeof item.question === "string" ? item.question : "");
+      const back = typeof item.back === "string" && item.back.trim() ? item.back : (typeof item.answer === "string" ? item.answer : "");
+      candidates.push({ front, back });
     }
   }
-  return cards;
+  return validateFlashcards(candidates);
 }
 
 export async function generateQuiz(userId: number, input: { title: string; topic: string; subjectId?: number | null; documentId?: number | null; scopeType?: "topic" | "chapter" | "section" | "range" | "document"; scopeLabel?: string; questionCount?: number; difficulty: "easy" | "medium" | "hard" }) {

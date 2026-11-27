@@ -17,7 +17,8 @@ This Hugging Face Space hosts the **4-bit quantized GGUF weights** of the custom
 
 1. Go to **[huggingface.co/new-space](https://huggingface.co/new-space)**.
 2. Name your Space `studentgpt-model`, select **Docker** as the Space SDK, and choose **CPU Basic (Free - 2 vCPU, 16 GB RAM)**.
-3. Upload the 4 files from this `model-training/hf-space/` folder (`Dockerfile`, `requirements.txt`, `app.py`, and `README.md`) to your Space.
+3. Upload the files from this `model-training/hf-space/` folder (`Dockerfile`, `requirements.txt`, `app.py`, `auth.py` and `README.md`) to your Space.
+   **Security:** in Space **Settings ? Variables and secrets** add the secret `STUDENTGPT_API_SECRET` (a long random value) and make the Space **private** if your plan allows it. Then set the same value as `HF_SPACE_API_SECRET` (and a read-scoped `HF_TOKEN`) in the StudentGPT server environment. Deploy the Space update BEFORE setting `HF_SPACE_API_SECRET` on the server.
 4. *(Optional)* In your Space **Settings → Variables**, set:
    - `HF_GGUF_REPO`: `hafsa-tahir/StudentGPT-Academic-GGUF` (created by Step 6 of the Google Colab notebook)
    - `HF_GGUF_FILE`: `unsloth.Q4_K_M.gguf`

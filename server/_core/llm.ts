@@ -3,7 +3,9 @@ import path from "node:path";
 import { ENV } from "./env";
 import { currentUserId } from "../security/requestContext";
 import { chargeUsage } from "../security/rateLimit";
-import { isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, providerKeyFor, trackProviderUsage } from "../security/providerQuota";
+import { AI_JSON_LIMITS, sanitizeAiJson } from "../security/aiJson";
+import { withInjectionGuard } from "../security/promptSafety";
+import { estimateRequestTokens, isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, providerKeyFor, reserveProviderRequest, settleProviderUsage, trackProviderUsage, type Reservation } from "../security/providerQuota";
 
 export type Role = "system" | "user" | "assistant" | "tool" | "function";
 
@@ -554,7 +556,7 @@ function recordLLMUsageLocal(candidate: ProviderCandidate, data: InvokeResult, r
  * Records a successful provider call: in-process tally (log line) + shared database accounting
  * (per provider/model daily usage, and the calling user's daily AI token budget). Best-effort, bounded by a short timeout.
  */
-async function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, response: Response): Promise<void> {
+async function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, response: Response, reservation?: Reservation): Promise<void> {
   recordLLMUsageLocal(candidate, data, response);
   try {
     const usage = (data as unknown as { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } }).usage;
@@ -564,7 +566,9 @@ async function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, 
     const userId = currentUserId();
     await Promise.race([
       Promise.all([
-        trackProviderUsage({ providerKey: providerKeyFor(candidate), promptTokens: prompt, completionTokens: completion }),
+        reservation?.reserved
+          ? (total > 0 ? settleProviderUsage({ providerKey: providerKeyFor(candidate), reservedTokens: reservation.reservedTokens, promptTokens: prompt, completionTokens: completion }) : Promise.resolve())
+          : trackProviderUsage({ providerKey: providerKeyFor(candidate), promptTokens: prompt, completionTokens: completion }),
         userId && total > 0 ? chargeUsage({ policy: "aiTokens", identity: `u:${userId}`, amount: total }) : Promise.resolve(),
       ]),
       new Promise(resolve => setTimeout(resolve, 3000)),
@@ -634,7 +638,10 @@ async function callGradioZeroGpuSpace(
       method: "POST",
       headers,
       body: JSON.stringify({
-        data: [JSON.stringify(messages), maxTokens, temperature],
+        // The shared secret is sent only when configured; deploy the updated Space (model-training/hf-space) FIRST.
+        data: process.env.HF_SPACE_API_SECRET
+          ? [JSON.stringify(messages), maxTokens, temperature, process.env.HF_SPACE_API_SECRET]
+          : [JSON.stringify(messages), maxTokens, temperature],
       }),
       signal: AbortSignal.timeout(10000),
     });
@@ -707,7 +714,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   } = params;
 
   const payload: Record<string, unknown> = {
-    messages: messages.map(normalizeMessage),
+    messages: withInjectionGuard(messages).map(normalizeMessage),
   };
 
   if (tools && tools.length > 0) {
@@ -830,6 +837,17 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
         continue;
       }
 
+      // Quota ENFORCEMENT before the external call: a provider at its configured daily cap is skipped without any request.
+      const reservation = await reserveProviderRequest(
+        providerKeyFor(candidate),
+        estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 0)
+      );
+      if (!reservation.allowed) {
+        lastError = `[${candidate.name}] skipped: daily provider quota reached (${reservation.reason})`;
+        console.warn(`Provider ${candidate.name} skipped: daily quota reached (${reservation.reason}); trying next candidate...`);
+        continue;
+      }
+
       const doFetch = () =>
         fetchWithBackoff(
           candidate.url,
@@ -850,7 +868,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
 
       if (response.ok) {
         const data = (await response.json()) as InvokeResult;
-        await recordLLMUsage(candidate, data, response);
+        await recordLLMUsage(candidate, data, response, reservation);
         if (data && Array.isArray(data.choices) && data.choices.length > 0 && data.choices[0]?.message) {
           if (typeof data.choices[0].message.content === "string") {
             data.choices[0].message.content = data.choices[0].message.content
@@ -1110,7 +1128,7 @@ function buildFallbackResult(params: InvokeParams): InvokeResult {
 export async function streamLLM(params: InvokeParams): Promise<Response> {
   assertApiKey();
   const payload: Record<string, unknown> = {
-    messages: params.messages.map(normalizeMessage),
+    messages: withInjectionGuard(params.messages).map(normalizeMessage),
     stream: true,
   };
   if (params.max_tokens ?? params.maxTokens) payload.max_tokens = params.max_tokens ?? params.maxTokens;
@@ -1124,6 +1142,14 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
   for (const candidate of candidates) {
     payload.model = candidate.model;
     try {
+      const streamReservation = await reserveProviderRequest(
+        providerKeyFor(candidate),
+        estimateRequestTokens(payload.messages, typeof payload.max_tokens === "number" ? payload.max_tokens : 800)
+      );
+      if (!streamReservation.allowed) {
+        lastError = `[${candidate.name}] skipped: daily provider quota reached (${streamReservation.reason})`;
+        continue;
+      }
       const response = await fetchWithBackoff(
         candidate.url,
         {
@@ -1338,7 +1364,26 @@ export function repairTruncatedJSON(jsonStr: string): string | null {
   return str;
 }
 
+/**
+ * Parses model output defensively: oversized output is rejected, and every parsed value is bounded (depth, breadth, string
+ * length) with prototype-pollution keys removed (see security/aiJson.ts). Callers still validate the shape they need.
+ */
 export function safeParseJSON<T>(raw: string, fallback?: Partial<T>): T {
+  if (typeof raw === "string" && raw.length > AI_JSON_LIMITS.maxChars) {
+    if (fallback) return fallback as T;
+    throw new Error("AI output is too large.");
+  }
+  const parsed = parseJsonLoose<T>(raw, fallback);
+  if (parsed === fallback) return parsed;
+  try {
+    return sanitizeAiJson(parsed) as T;
+  } catch {
+    if (fallback) return fallback as T;
+    throw new Error("Invalid JSON output from AI provider.");
+  }
+}
+
+function parseJsonLoose<T>(raw: string, fallback?: Partial<T>): T {
   if (!raw || typeof raw !== "string") {
     if (fallback) return fallback as T;
     throw new Error("Empty LLM response content");

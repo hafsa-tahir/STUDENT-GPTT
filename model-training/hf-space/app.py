@@ -5,6 +5,7 @@ import inspect
 import torch
 import safetensors.torch
 import gradio as gr
+from auth import input_within_limits, verify_secret
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # Force safetensors to load weights on CPU during ZeroGPU startup (before @spaces.GPU attaches physical CUDA)
@@ -72,7 +73,13 @@ model.eval()
 
 
 @spaces.GPU(duration=25)
-def predict(prompt_or_json: str, max_tokens: int = 1500, temperature: float = 0.3):
+def predict(prompt_or_json: str, max_tokens: int = 1500, temperature: float = 0.3, api_secret: str = ""):
+    # Shared-secret authentication. Enabled when the Space secret STUDENTGPT_API_SECRET is set: the StudentGPT server sends
+    # it as the 4th (hidden) input; anyone else - including the public web form - is rejected before any GPU time is used.
+    if not verify_secret(api_secret, os.environ.get("STUDENTGPT_API_SECRET", "")):
+        return "Unauthorized."
+    if not input_within_limits(prompt_or_json):
+        return "Input too long."
     if not prompt_or_json or not str(prompt_or_json).strip():
         return "Please enter a question."
 
@@ -121,12 +128,13 @@ with gr.Blocks(title="StudentGPT 24/7 ZeroGPU Academic AI Engine") as demo:
     )
     max_tok = gr.Slider(minimum=128, maximum=2000, value=1500, step=64, label="Max New Tokens")
     temp = gr.Slider(minimum=0.05, maximum=1.0, value=0.3, step=0.05, label="Temperature")
+    secret_in = gr.Textbox(visible=False, value="", type="password", label="api_secret")
     btn = gr.Button("Generate Academic Response", variant="primary")
     out = gr.Markdown(label="StudentGPT Output")
 
     btn.click(
         fn=predict,
-        inputs=[inp, max_tok, temp],
+        inputs=[inp, max_tok, temp, secret_in],
         outputs=out,
         api_name="predict",
     )

@@ -6,6 +6,14 @@
 android
 uploads
 dist
+scratch
+# Never upload local secrets (the Vercel CLI only ignores .env.local by default; plain .env would be uploaded)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
 *.safetensors
 model-training/studentgpt_lora_model/adapter_model.safetensors
 model-training/studentgpt_lora_model/tokenizer.json

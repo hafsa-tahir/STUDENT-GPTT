@@ -20,3 +20,7 @@ In scope: https://student-gptt.vercel.app, the API under `/api/*`, the Android a
 * Re-run the cross-user integration tests (`server/security/authz.integration.test.ts`, needs `TEST_DATABASE_URL`) whenever a new endpoint or table is added. Every new tRPC procedure must use `protectedProcedure`, or `limitedProcedure(...)` if it calls an AI/external service, and must scope every query by `ctx.user.id`.
 * Documentation: `security/SECURITY_AUDIT_REPORT.md`, `security/SECURITY_CONFIGURATION.md`, `security/SECURITY_TEST_REPORT.md`, `security/SECURITY_DEPLOYMENT_CHECKLIST.md`.
 
+## Security documentation
+
+* [Audit report](security/SECURITY_AUDIT_REPORT.md) � [Test report](security/SECURITY_TEST_REPORT.md) � [Configuration](security/SECURITY_CONFIGURATION.md) � [Deployment checklist](security/SECURITY_DEPLOYMENT_CHECKLIST.md)
+* [Database-backed rate limiting](security/RATE_LIMITING_DESIGN.md) � [TiDB verification](security/TIDB_TEST_DATABASE.md)

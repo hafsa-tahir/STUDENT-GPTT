@@ -2,6 +2,26 @@
 
 **Do not deploy straight to production.** All changes live on branch `security/hardening` (not pushed, not deployed). Nothing in this work rotated credentials, rewrote history, changed bucket visibility, or deleted data.
 
+## Release blockers & manual steps (final, in order)
+
+| # | Step | Who | Status |
+|---|---|---|---|
+| 1 | Supabase bucket `studentgpt-storage` private | owner | ? done, verified read-only 2026-11-27 (`public:false`) |
+| 2 | Run `pnpm test:db` on a throw-away **TiDB** test database ([TIDB_TEST_DATABASE.md](TIDB_TEST_DATABASE.md) �2�3). If anything fails, stop. | owner | ?? open |
+| 3 | Create a least-privilege runtime DB user (`SELECT, INSERT, UPDATE, DELETE`) and put *its* URL in Vercel `DATABASE_URL` ([TIDB_TEST_DATABASE.md](TIDB_TEST_DATABASE.md) �5) | owner | ?? open |
+| 4 | **Apply migration 0006 to production TiDB before deploying code**: `$env:DATABASE_URL="<admin url>"; pnpm.cmd exec drizzle-kit migrate` (read-only check shows `__drizzle_migrations` = 0000�0005, so only 0006 runs; it only *creates* 3 new tables, nothing is altered or dropped). | owner | ?? open |
+| 5 | Vercel env vars: `CRON_SECRET` for **Production** too (= 16 random chars; Preview alone is not enough � crons run only on production deployments), plus everything in `.env.example` / [SECURITY_CONFIGURATION.md](SECURITY_CONFIGURATION.md) �8 for Production **and** Preview | owner | ?? Preview done, Production open |
+| 6 | Hugging Face: upload `model-training/hf-space/app.py` + `auth.py`, add Space secret `STUDENTGPT_API_SECRET`; **then** set `HF_SPACE_API_SECRET` (same value) and a read-scoped `HF_TOKEN` in Vercel; optionally make the Space private | owner | ?? open |
+| 7 | Deploy to **Preview** and run the verification list in �3 (login, upload, "View" a document, each AI feature, a 429, `curl -H "Authorization: Bearer $CRON_SECRET" https://<preview>/api/maintenance/cleanup` ? `{"ok":true,�}`, same call without the header ? 401, with a wrong origin ? 403) | owner | ?? open |
+| 8 | Check TiDB Cloud ? Usage ? Request Units after one day of Preview traffic; compare with the 10�20 % estimate in `RATE_LIMITING_DESIGN.md` �4; set spending limit to $0 | owner | ?? open |
+| 9 | Switch `Content-Security-Policy-Report-Only` to enforcing after a clean report-only period | owner | ?? open |
+| 10 | Android: build and test a debug APK against Preview before publishing any APK | owner | ?? open |
+| 11 | Rotate the provider keys in the local `.env` if the laptop/`.env` could have been exposed; keep using the new `.vercelignore` | owner | ?? recommended |
+| 12 | GitHub: protect `main`, require the **Security** workflow (now includes the DB job), enable Dependabot + secret scanning + push protection | owner | ?? open |
+| 13 | Optional: `AI_PROVIDER_LIMITS` caps for Gemini/OpenRouter (defaults only cap the two Groq gpt-oss models) | owner | ? optional |
+
+**Vercel Hobby cron restrictions (verified from Vercel docs):** `vercel.json` has one job, `17 3 * * *` (daily). Hobby allows **one run per day at most** (a more frequent expression makes the *deployment fail*) and fires at an unspecified minute within the hour (�59 min precision). The route itself cannot be abused: it answers **404** when `CRON_SECRET` is missing or shorter than 16 characters, **401** for a missing/wrong bearer token (constant-time compare, logged), **403** for browser requests from a foreign Origin, and it stops after `CLEANUP_TIME_BUDGET_MS` (default 8000 ms, returns `partial:true` and continues next day) so it never hits the function time limit. If a job is missed, nothing breaks: limiter windows reset lazily; cleanup only reclaims space.
+
 ## 0. Credentials needing attention
 
 | Item | Action |

@@ -14,7 +14,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY app.py auth.py ./
 
 # Hugging Face Spaces default port is 7860
 EXPOSE 7860

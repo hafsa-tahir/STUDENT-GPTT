@@ -1,25 +1,27 @@
 import fs from "node:fs";
 import path from "node:path";
 import mysql from "mysql2";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { resetAndMigrate, resolveTestDatabase, testConnectionOptions } from "./testDatabase";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseStore, RATE_LIMIT_DDL, type SqlExecutor, type WindowSpec } from "./rateLimitStores";
 import { poolExecutor } from "./sqlExecutor";
 import {
   __resetRateLimitForTests, __setRateLimitExecutorForTests, acquireConcurrency, chargeUsage, checkRateLimit, resolveBackend,
 } from "./rateLimit";
 import {
-  __setProviderQuotaExecutorForTests, getProviderQuotaSummary, isProviderCoolingDown, markProviderLimited, trackProviderUsage,
+  __setProviderQuotaExecutorForTests, getProviderQuotaSummary, isProviderCoolingDown, markProviderLimited, trackProviderUsage, reserveProviderRequest, settleProviderUsage,
 } from "./providerQuota";
 import { runCleanup } from "./maintenance";
 
 /**
  * Real-database tests for the database-backed rate limiter (MySQL/MariaDB/TiDB-compatible SQL).
- * Needs a dedicated TEST database:  TEST_DATABASE_URL=mysql://root@127.0.0.1:3399/studentgpt_test
- * Refuses databases whose name does not contain "test". Skipped (not failed) when TEST_DATABASE_URL is unset.
+ * Needs a dedicated throw-away TEST database (see security/TIDB_TEST_DATABASE.md). DROPS ALL TABLES in it, therefore
+ * resolveTestDatabase() demands: name ends with "_test", TEST_DATABASE_CONFIRM_DROP=<name>, differs from DATABASE_URL.
+ * Skipped (not failed) when TEST_DATABASE_URL is unset; throws (fails loudly) when it is set but unsafe.
  */
-const url = process.env.TEST_DATABASE_URL;
-const dbName = url ? new URL(url).pathname.replace(/^\//, "") : "";
-const enabled = Boolean(url) && /test/i.test(dbName);
+const testDb = resolveTestDatabase();
+const url = testDb.url;
+const enabled = testDb.enabled;
 
 const m: WindowSpec = { name: "minute", limit: 5, windowSec: 60 };
 const id = (s: string) => `hash-${s}`;
@@ -27,7 +29,7 @@ const id = (s: string) => `hash-${s}`;
 describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
   const pools: mysql.Pool[] = [];
   const makePool = () => {
-    const pool = mysql.createPool({ uri: url!, connectionLimit: 20, waitForConnections: true, queueLimit: 0 });
+    const pool = mysql.createPool({ ...testConnectionOptions(url!), connectionLimit: 20, waitForConnections: true, queueLimit: 0 });
     pools.push(pool);
     return pool;
   };
@@ -41,20 +43,12 @@ describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
     admin = makePool();
     exec = poolExecutor(async () => admin);
     // Apply the REAL drizzle migrations (also proves migration 0006 is valid SQL on a real server).
-    await q("SET FOREIGN_KEY_CHECKS = 0");
-    // start from an empty schema every run (this is a throw-away TEST database)
-    const existing = await q("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE()");
-    for (const row of existing) await q(`DROP TABLE IF EXISTS \`${row.name ?? row.NAME ?? row.TABLE_NAME}\``);
-    const journal = JSON.parse(fs.readFileSync(path.join(process.cwd(), "drizzle/meta/_journal.json"), "utf8"));
-    for (const entry of journal.entries) {
-      const sql = fs.readFileSync(path.join(process.cwd(), "drizzle", `${entry.tag}.sql`), "utf8");
-      for (const statement of sql.split("--> statement-breakpoint").map(s => s.trim()).filter(Boolean)) {
-        try { await q(statement); } catch (e: any) {
-          if (!/already exists|Duplicate (key|column)|doesn't exist/i.test(String(e.message))) throw new Error(`migration ${entry.tag} failed: ${e.message}`);
-        }
-      }
-    }
-    await q("SET FOREIGN_KEY_CHECKS = 1");
+    // start from an empty schema every run (gated: this is a throw-away TEST database)
+    const conn = await admin.promise().getConnection(); // FOREIGN_KEY_CHECKS is per connection: use one for the whole reset
+    try {
+      const cq = async (sql: string) => (await conn.query(sql))[0];
+      await resetAndMigrate(cq, async () => ((await cq("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE()")) as any[]).map(r => String(r.name ?? r.NAME ?? r.TABLE_NAME)));
+    } finally { conn.release(); }
     // one pool per simulated serverless instance (created ONCE; each has its own connections and store object)
     instances = Array.from({ length: 4 }, () => {
       const pool = makePool();
@@ -251,14 +245,17 @@ describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
       expect((await acquireConcurrency({ policy: "aiChat", identity: "u:5" })).acquired).toBe(true);
     });
 
-    it("FAIL CLOSED for expensive policies / fail open for cheap ones when the database errors", async () => {
+    it("FAIL CLOSED for expensive policies / strict degraded cap (not unlimited) for cheap ones when the database errors", async () => {
       const broken: SqlExecutor = { run: async () => { const e: any = new Error("Table 'x.rateLimitCounters' doesn't exist"); e.code = "ER_NO_SUCH_TABLE"; throw e; } };
       __setRateLimitExecutorForTests(broken);
       expect(await checkRateLimit({ policy: "aiChat", identity: "u:1" })).toMatchObject({ allowed: false, reason: "backend_unavailable", retryAfterSec: 30 });
       expect(await checkRateLimit({ policy: "notes", identity: "u:1" })).toMatchObject({ allowed: false, reason: "backend_unavailable" });
       expect((await acquireConcurrency({ policy: "aiChat", identity: "u:1" })).acquired).toBe(false);
-      expect((await checkRateLimit({ policy: "api", identity: "u:1" })).allowed).toBe(true); // cheap: fail open
+      expect((await checkRateLimit({ policy: "api", identity: "u:1" })).allowed).toBe(true); // cheap: degraded mode still serves...
       expect((await checkRateLimit({ policy: "ipUnauthenticated", identity: "ip:1.2.3.4" })).allowed).toBe(true);
+      let served = 0; // ...but only up to a quarter of the normal 120/min, so an outage is not an unlimited abuse window
+      for (let i = 0; i < 400; i++) if ((await checkRateLimit({ policy: "api", identity: "u:flood" })).allowed) served++;
+      expect(served).toBe(30);
     });
 
     it("never falls back to in-process counters: with a broken database the memory store is not used", async () => {
@@ -289,6 +286,100 @@ describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
       expect(await isProviderCoolingDown("groq:qwen/qwen3.8-27b")).toBe(false);
       const [row] = await getProviderQuotaSummary(1);
       expect(row.rateLimited).toBe(1);
+    });
+  });
+
+  describe("AI provider quota ENFORCEMENT (reserved before the external call)", () => {
+    const saved = process.env.AI_PROVIDER_LIMITS;
+    afterAll(() => { if (saved === undefined) delete process.env.AI_PROVIDER_LIMITS; else process.env.AI_PROVIDER_LIMITS = saved; });
+
+    it("request cap is atomic: 100 concurrent reservations, cap 10 -> exactly 10 allowed, row never exceeds the cap", async () => {
+      process.env.AI_PROVIDER_LIMITS = JSON.stringify({ "test:p": { rpd: 10 } });
+      __setProviderQuotaExecutorForTests(exec);
+      const results = await Promise.all(Array.from({ length: 100 }, () => reserveProviderRequest("test:p", 10)));
+      expect(results.filter(r => r.allowed)).toHaveLength(10);
+      expect(results.filter(r => !r.allowed).every(r => r.reason === "request_cap")).toBe(true);
+      expect((await getProviderQuotaSummary(1))[0]).toMatchObject({ providerKey: "test:p", requests: 10 });
+    });
+
+    it("token cap is atomic: tpd 1000, 300 per reservation, 10 concurrent -> exactly 3 allowed", async () => {
+      process.env.AI_PROVIDER_LIMITS = JSON.stringify({ "test:t": { tpd: 1000 } });
+      __setProviderQuotaExecutorForTests(exec);
+      const results = await Promise.all(Array.from({ length: 10 }, () => reserveProviderRequest("test:t", 300)));
+      expect(results.filter(r => r.allowed)).toHaveLength(3);
+      expect(results.filter(r => !r.allowed).every(r => r.reason === "token_cap")).toBe(true);
+    });
+
+    it("settling replaces the estimate with real usage (and never double-counts the request)", async () => {
+      process.env.AI_PROVIDER_LIMITS = JSON.stringify({ "test:s": { rpd: 100, tpd: 100000 } });
+      __setProviderQuotaExecutorForTests(exec);
+      const r = await reserveProviderRequest("test:s", 500);
+      expect(r).toMatchObject({ allowed: true, reserved: true, reservedTokens: 500 });
+      await settleProviderUsage({ providerKey: "test:s", reservedTokens: r.reservedTokens, promptTokens: 120, completionTokens: 30 });
+      expect((await getProviderQuotaSummary(1))[0]).toMatchObject({ requests: 1, promptTokens: 120, completionTokens: 30 });
+    });
+
+    it("providers without a cap are not reserved (no row is written; tracking records them after the call)", async () => {
+      process.env.AI_PROVIDER_LIMITS = "{}";
+      __setProviderQuotaExecutorForTests(exec);
+      expect(await reserveProviderRequest("test:uncapped", 100)).toMatchObject({ allowed: true, reserved: false });
+      expect(await getProviderQuotaSummary(1)).toHaveLength(0);
+    });
+
+    it("a new UTC day starts a fresh budget (yesterday's row does not count)", async () => {
+      process.env.AI_PROVIDER_LIMITS = JSON.stringify({ "test:d": { rpd: 2 } });
+      __setProviderQuotaExecutorForTests(exec);
+      await q("INSERT INTO aiProviderQuota (providerKey, dayKey, requests) VALUES ('test:d', CAST(DATE_FORMAT(UTC_TIMESTAMP() - INTERVAL 1 DAY, '%Y%m%d') AS UNSIGNED), 999)");
+      expect((await reserveProviderRequest("test:d", 1)).allowed).toBe(true);
+      expect((await reserveProviderRequest("test:d", 1)).allowed).toBe(true);
+      expect((await reserveProviderRequest("test:d", 1)).allowed).toBe(false);
+    });
+
+    it("a database error fails OPEN for the provider cap only (per-user limits stay fail-closed)", async () => {
+      process.env.AI_PROVIDER_LIMITS = JSON.stringify({ "test:e": { rpd: 1 } });
+      __setProviderQuotaExecutorForTests({ run: async () => { throw new Error("connection lost"); } });
+      expect(await reserveProviderRequest("test:e", 1)).toMatchObject({ allowed: true, reserved: false, reason: "unavailable" });
+    });
+  });
+
+  describe("statement budget (database resource review)", () => {
+    const keys = ["RATE_LIMIT_BACKEND", "GROQ_API_KEYS", "GROQ_API_KEY", "GEMINI_API_KEYS", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "BUILT_IN_FORGE_API_KEY", "AI_PROVIDER_TRACKING", "RATE_LIMIT_AICHAT_MINUTE", "RATE_LIMIT_AICHAT_DAY", "RATE_LIMIT_AITOKENS_DAY", "RATE_LIMIT_API_MINUTE"];
+    const saved: Record<string, string | undefined> = {};
+    beforeAll(() => { for (const k of keys) saved[k] = process.env[k]; });
+    afterAll(() => { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } vi.restoreAllMocks(); });
+
+    it("a steady-state authenticated API call and a complete AI chat request use a small, bounded number of statements", async () => {
+      for (const k of ["RATE_LIMIT_AICHAT_MINUTE", "RATE_LIMIT_AICHAT_DAY", "RATE_LIMIT_AITOKENS_DAY", "RATE_LIMIT_API_MINUTE"]) delete process.env[k]; // production defaults, not overrides leaked by earlier tests
+      Object.assign(process.env, { RATE_LIMIT_BACKEND: "database", GROQ_API_KEYS: "gsk_testkey_1234567890", GROQ_API_KEY: "", GEMINI_API_KEYS: "", GEMINI_API_KEY: "", OPENROUTER_API_KEY: "", BUILT_IN_FORGE_API_KEY: "", AI_PROVIDER_TRACKING: "true" });
+      vi.resetModules();
+      const log: string[] = [];
+      const counting: SqlExecutor = { run: async (sql, params) => { log.push(sql.replace(/\s+/g, " ").trim().split(" ")[0].toUpperCase() + " " + (/`(\w+)`/.exec(sql)?.[1] ?? "")); return exec.run(sql, params); } };
+      const rl = await import("./rateLimit"); const pq = await import("./providerQuota"); const gate = await import("./enforce");
+      const ctx = await import("./requestContext"); const llm = await import("../_core/llm");
+      rl.__resetRateLimitForTests(); rl.__setRateLimitExecutorForTests(counting); pq.__setProviderQuotaExecutorForTests(counting);
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        if (String(input).includes(".hf.space")) return new Response("down", { status: 503 });
+        const model = (JSON.parse(String(init?.body ?? "{}")) as { model?: string }).model;
+        return new Response(JSON.stringify({ id: "x", created: 1, model, usage: { prompt_tokens: 700, completion_tokens: 500, total_tokens: 1200 }, choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      });
+      const oneAiRequest = async (prompt: string) => {
+        await rl.checkRateLimit({ policy: "api", identity: "u:900" }); // tRPC middleware
+        const g = await gate.rateLimitGate("aiChat", "u:900", { concurrency: true }); // token pre-check + per-user windows + lease
+        if (!g.allowed) throw new Error("unexpected denial");
+        try { await ctx.runWithUser(900, () => llm.invokeLLM({ messages: [{ role: "user", content: prompt }], maxTokens: 50 })); } finally { await g.release(); }
+      };
+      const measure = async (fn: () => Promise<unknown>) => { log.length = 0; await fn(); return [...log]; };
+
+      const firstApi = await measure(() => rl.checkRateLimit({ policy: "api", identity: "u:901" }));
+      const steadyApi = await measure(() => rl.checkRateLimit({ policy: "api", identity: "u:901" }));
+      const firstAi = await measure(() => oneAiRequest("budget prompt one"));
+      const steadyAi = await measure(() => oneAiRequest("budget prompt two"));
+      const summary = { firstApi: firstApi.length, steadyApi: steadyApi.length, firstAi: firstAi.length, steadyAi: steadyAi.length, steadyAiStatements: steadyAi };
+      console.log("STATEMENT_BUDGET " + JSON.stringify(summary));
+      expect(steadyApi).toHaveLength(1);                 // one atomic UPDATE per authenticated API call
+      expect(steadyAi.length).toBeLessThanOrEqual(8);    // limiter + provider quota + token accounting for a complete AI request
+      expect(firstAi.filter(s => !s.startsWith("CREATE")).length).toBeLessThanOrEqual(24); // measured 20: first request of a window/day also creates its rows (CREATE TABLE = dev-only auto-migrate, never in production)
+      expect(steadyAi.filter(s => /^(INSERT IGNORE|CREATE)/.test(s))).toHaveLength(0); // no DDL / row-creation churn in steady state
     });
   });
 

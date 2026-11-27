@@ -2,6 +2,7 @@ import { and, asc, desc, eq, like } from "drizzle-orm";
 import { documentChunks, documents, revisionGuides, stickyNotes, studyNotes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
+import { wrapUntrusted } from "./security/promptSafety";
 
 function database<T>(value: T | null): T {
   if (!value) throw new Error("The database connection is not available.");
@@ -420,7 +421,7 @@ CRITICAL INSTRUCTIONS:
 
 Make sure every heading, definition, formula, and conceptual mechanism from the source text below is thoroughly captured:
 
-${source.promptContext}`;
+${wrapUntrusted(source.promptContext, "DOCUMENT")}`;
 
   let content;
   let modelUsed = "studentgpt-academic-engine";
@@ -457,7 +458,7 @@ Return ONLY a valid JSON object with:
 - "revisionReminders": Array of 2 active recall questions from this part
 
 DOCUMENT PART ${idx + 1} CONTENT:
-${segText}`;
+${wrapUntrusted(segText, "DOCUMENT")}`;
 
       try {
         const segResp = await invokeLLM({
@@ -597,7 +598,7 @@ Return ONLY a valid JSON object with:
       },
       {
         role: "user",
-        content: `Create a complete, document-grounded revision guide titled '${cleanTitle}' strictly from the document below. Return ONLY a valid JSON object:\n\n${revContext}`
+        content: `Create a complete, document-grounded revision guide titled '${cleanTitle}' strictly from the document below. Return ONLY a valid JSON object:\n\n${wrapUntrusted(revContext, "DOCUMENT")}`
       }
     ],
     response_format: { type: "json_object" },
@@ -853,10 +854,10 @@ STRICT GROUNDING DIRECTIVES:
   const userPrompt = `Document: ${docName}
 
 DOCUMENT TEXT:
-${docText.slice(0, 30000)}
+${wrapUntrusted(docText.slice(0, 30000), "DOCUMENT")}
 
 STUDENT QUESTION:
-${input.question}`;
+${wrapUntrusted(input.question, "QUESTION")}`;
 
   const response = await invokeLLM({
     messages: [

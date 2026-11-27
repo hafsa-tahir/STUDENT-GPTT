@@ -1,4 +1,6 @@
+import mysql from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { applyDrizzleMigrations, resolveTestDatabase, testConnectionOptions } from "./testDatabase";
 
 /**
  * Cross-user (IDOR / BOLA) integration tests with two isolated test users.
@@ -11,9 +13,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
  * Skipped (not failed) when TEST_DATABASE_URL is not set - see SECURITY_TEST_REPORT.md.
  */
 
-const testDbUrl = process.env.TEST_DATABASE_URL;
-const dbName = testDbUrl ? new URL(testDbUrl).pathname.replace(/^\//, "") : "";
-const enabled = Boolean(testDbUrl) && /test/i.test(dbName);
+// Same safety gate as rateLimit.db.test.ts (name ends with _test, explicit confirm, differs from DATABASE_URL).
+const testDb = resolveTestDatabase();
+const testDbUrl = testDb.url;
+const enabled = testDb.enabled;
 
 vi.mock("../_core/llm", async importOriginal => {
   const actual = await importOriginal<typeof import("../_core/llm")>();
@@ -39,6 +42,12 @@ describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", 
   let aDocKey = "";
 
   beforeAll(async () => {
+    // Make sure the schema exists (empty test database): apply the committed migrations only when the core table is missing.
+    const conn = await mysql.createConnection(testConnectionOptions(testDbUrl!));
+    try {
+      const [tables] = (await conn.query("SHOW TABLES LIKE 'users'")) as [unknown[], unknown];
+      if (tables.length === 0) await applyDrizzleMigrations(async sql => conn.query(sql));
+    } finally { await conn.end(); }
     process.env.DATABASE_URL = testDbUrl!;
     process.env.NODE_ENV = "test";
     dbm = await import("../db");

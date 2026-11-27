@@ -91,24 +91,58 @@ All run on a **real MariaDB 11.4.5** server (the repository's drizzle migrations
 
 Plus 25 unit tests (Redis/memory stores & facade), 5 integration tests for `llm.ts` + quota (fake SQL), HTTP-level tests (cleanup route auth, 429 path) and static guards (no `MemoryStore` outside the facade; production refuses memory).
 
-**Not verified:** a run against **TiDB**. The SQL uses only MySQL-compatible constructs (`INSERT IGNORE`, `ON DUPLICATE KEY UPDATE`, `IF()`, `DIV`, `UNIX_TIMESTAMP()`, `UPDATE … LIMIT`-free conditional updates), but run the same suite against a throw-away TiDB **test** database before production:
+**TiDB status:** the suite has **not** been run on TiDB (that needs a throw-away TiDB database only the owner can create). What *was* verified against the real cluster, read-only, is in `security/TIDB_TEST_DATABASE.md` �1 (strict TLS handshake, TiDB v8.5.3, pessimistic mode, every SQL function the limiter uses). The exact procedure to run the same suite on TiDB is `security/TIDB_TEST_DATABASE.md`; the same tests also run in CI against MySQL 8 (`pnpm test:db`, job `db-integration`).
 
-```powershell
-$env:TEST_DATABASE_URL = "mysql://USER:PASS@host:4000/studentgpt_ratelimit_test"   # the suite DROPS every table in it; name must contain "test"
-pnpm vitest run server/security/rateLimit.db.test.ts
-```
+## 4. Cost / capacity (measured statements, estimated Request Units)
 
-## 4. Cost / capacity (zero-budget reality check)
+### Measured on a real server (test "statement budget (database resource review)")
 
-| Operation | DB statements (typical) |
-|---|---|
-| any authenticated tRPC call (`api` limit) | 1 UPDATE |
-| AI request (chat, notes, quiz, …) | `api` 1 + token pre-check 1 (read) + policy 1 + slot 1–2 + release 1 + provider usage 1 + token charge 1 ≈ **7–8** |
-| anonymous request | 1 UPDATE |
+| Operation | SQL statements, steady state | First request of a window/day |
+|---|---|---|
+| authenticated tRPC call (`api` limit) | **1** (`UPDATE rateLimitCounters`) | 7 incl. the one-time DDL of dev auto-migrate; � 3�4 in production |
+| complete AI request (api limit + token pre-check + per-user windows + lease acquire + provider **reservation** + lease release + provider settle + token charge) | **8** (counted: `UPDATE` counters, `SELECT`, `UPDATE` counters, `UPDATE` slots, `UPDATE` quota, `INSERT � ON DUPLICATE` token charge, `UPDATE` quota, `UPDATE` slots) | = 20 (measured 20 without DDL) |
+| anonymous request | 1 | 3�4 |
 
-These are tiny single-row statements on primary keys, but **they are real database load**: every request now writes. On TiDB Cloud Serverless the free tier meters Request Units; a few thousand AI requests/day costs a small fraction of it, but a bot flood against anonymous endpoints would also cost RUs (bounded by the per-IP limit, 60/min/IP). If RU usage ever matters, raise the `api` window (`RATE_LIMIT_API_MINUTE`) or switch just the limiter to Redis (`RATE_LIMIT_BACKEND=redis`).
+All are single-row primary-key statements. The provider reservation costs **one** conditional `UPDATE` in the steady state (row creation only on the first call of the day).
 
-Throughput ceiling: the free AI quotas (a few hundred calls/day in total) are far below what this limiter can handle; the limiter is not the bottleneck.
+### Estimate for the target of 5,000�6,000 AI requests/day
+
+Assumptions (stated, not measured): 6,000 AI requests/day, plus 10 other authenticated API calls per AI request (page loads, lists, polling) = 60,000 calls/day; anonymous/bot traffic is capped at 60 requests/min/IP.
+
+| | per day | per 30 days |
+|---|---|---|
+| AI-flow statements (6,000 � 8) | 48,000 | 1.44 M |
+| other API statements (60,000 � 1) | 60,000 | 1.8 M |
+| **total limiter statements** | **� 108,000** | **� 3.2 M** |
+
+TiDB Cloud Starter meters Request Units (RU): 3 ms SQL CPU = 1 RU; write requests � 0.5�1 RU each; reads 8 requests = 1 RU; payloads here are bytes, not KiB. Using a deliberately pessimistic **1.5�3 RU per statement**: **� 4.9�9.7 M RU/month = 10�20 % of the 50 M RU monthly free quota** (per instance, free tier as published by TiDB Cloud). This is a calculation from the published RU formula, **not a measurement on TiDB** � read the real number in the TiDB Cloud console (Usage ? Request Units) after a day of Preview traffic. The application's own queries (notes, documents, chat history) come on top of this and were not measured.
+
+Other resources:
+* **Storage:** one `rateLimitCounters` row per (policy, identity) with `expiresAt` = 25 h (daily windows); cleanup removes expired rows daily. With a few thousand active identities this is well under 5 MB of the 5 GiB free storage. `aiProviderQuota` = one row per provider per day, kept 60 days.
+* **Connections:** pool 10 per serverless instance, queue bounded at 50; TiDB Starter allows 400 concurrent connections.
+* **Latency:** � 8 sequential round trips per AI request. Keep the Vercel function region next to TiDB (the cluster is in `us-east-1` ? Vercel `iad1`).
+* **If RU becomes a problem:** raise `RATE_LIMIT_API_MINUTE` / lower the `api` policy cost, or move *only* the cheap `api` policy to Redis later (`RATE_LIMIT_BACKEND=redis`; not required, not enabled). A quota-exhausted database also takes the app's own queries down, so the limiter is not the only dependency.
+
+## 4b. AI provider quotas are enforced BEFORE the external call
+
+`providerQuota.reserveProviderRequest()` runs in `invokeLLM()` and `streamLLM()` immediately before every external provider request:
+
+1. One atomic conditional `UPDATE aiProviderQuota SET requests = requests + 1, promptTokens = promptTokens + <estimate> WHERE providerKey = ? AND dayKey = <UTC today> AND requests < <rpd> AND promptTokens + completionTokens + <estimate> <= <tpd>`.
+2. 1 row affected ? the call may proceed (reserved). 0 rows ? the row for today does not exist yet (`INSERT IGNORE`, retry once) **or** the cap is reached ? the candidate is **skipped without sending any request** and the next provider is tried.
+3. After the response only the *token estimate is corrected* (`settleProviderUsage`); the request is not counted twice.
+
+Caps: built-in defaults for the Groq models the app uses (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`: 950 requests/day and 190,000 tokens/day, i.e. ~5 % below Groq's published free limits of 1,000 RPD / 200 K TPD). Override or add caps with `AI_PROVIDER_LIMITS` (JSON, key = `provider:model` or `provider:*`, `null` removes a default). Providers without a cap (Gemini, OpenRouter, the HF Space) are only *tracked*, plus the existing 429-cooldown, because their real limits depend on the account/plan and must be configured by you.
+
+Verified on a real database: 100 concurrent reservations with cap 10 ? exactly 10 allowed; token cap 1000 / 300 each ? exactly 3; day rollover; settle correctness; and with a mocked network, a capped provider receives **zero** requests. Limits: the estimate is `chars/4 + max_tokens` (conservative); `fetchWithBackoff` retries after a 429 are not counted separately; a database error makes the **provider cap** fail open (the provider answers 429 and the cooldown logic applies) � the **per-user** limits stay fail-closed.
+
+## 4c. Fail-open review (cheap policies)
+
+| Policy | Backend healthy | Backend failing |
+|---|---|---|
+| expensive AI/upload/search/TTS policies, token budget, concurrency leases | atomic DB limit | **fail closed** (503, `Retry-After: 30`); never an in-process counter |
+| `api` (120/min/user), `ipUnauthenticated` (60/min/IP), `auth` (10 failures/15 min/IP) | atomic DB limit | **strict degraded cap**: a per-instance emergency counter at 25 % (`auth`: 50 %) of the normal limit � never unlimited, can only be stricter than normal |
+
+Why not fail closed: the same database serves logins and data, so a failing limiter usually means the app is already degraded, and locking out every student from login adds nothing. Why not fail open (previous behaviour): an attacker who could trip the limiter database (or who waits for an outage) would get unlimited login attempts. Residual risk: the degraded cap is per serverless instance, so N instances allow N � the degraded limit; still bounded and logged (`rate_limit_backend_error`, at most one log per 30 s). Tests: `rateLimit.test.ts`, `rateLimit.db.test.ts`.
 
 ## 5. Deploying it safely
 

@@ -1,0 +1,20 @@
+title = "StudentGPT gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Only clearly fake placeholder credentials used by unit tests are allow-listed. Real provider keys never match these.
+[allowlist]
+description = "fake test credentials and generated/vendored paths"
+regexes = [
+  '''gsk_testkey_[0-9]{6,}''',
+  '''sk-or-test-key-[0-9]{6,}''',
+  '''a-long-random-shared-secret-value''',
+]
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)scratch/''',
+  '''(^|/)dist/''',
+  '''(^|/)\.git/''',
+  '''pnpm-lock\.yaml$''',
+]

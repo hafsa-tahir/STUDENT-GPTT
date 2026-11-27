@@ -7,7 +7,9 @@ describe("research document export", () => {
     expect(markdown).toContain("# Learning theory");
     expect(markdown).toContain("[Reddit] Student discussion");
     expect(markdown).toContain("https://example.edu/text");
-    expect(markdown).toContain("## Methodology and study approach");
+    expect(markdown).toContain("## 6.0 Methodologies & Practical Applications");
+    expect(markdown).toContain("Research Methodologies");
+    expect(markdown).toContain("Compare recall conditions.");
     expect(markdown).toContain("Recognition is not recall.");
     expect(markdown).toContain("Relevance: retrieval match");
   });
