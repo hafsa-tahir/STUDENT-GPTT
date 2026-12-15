@@ -39,3 +39,4 @@ export function withInjectionGuard<T extends ChatLike>(messages: T[]): T[] {
   }
   return [{ role: "system", content: UNTRUSTED_CONTENT_RULE } as unknown as T, ...messages];
 }
+

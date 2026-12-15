@@ -30,3 +30,4 @@ describe("test-database safety gate (the DB tests DROP ALL TABLES)", () => {
     expect(() => resolveTestDatabase({ ...base, TEST_DATABASE_URL: "not a url" })).toThrow(/valid URL/);
   });
 });
+

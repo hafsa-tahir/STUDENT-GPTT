@@ -131,13 +131,16 @@ describe('backend failures (no in-memory fallback)', () => {
       expect(await checkRateLimit({ policy: 'aiChat', identity: 'u', fetchImpl: r.fetchImpl })).toMatchObject({ allowed: false, reason: 'backend_unavailable', retryAfterSec: 30 });
     }
     let api = 0, ip = 0, auth = 0;
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-01-01T00:00:00.250Z')); // one fixed second
     for (let i = 0; i < 300; i++) {
       if ((await checkRateLimit({ policy: 'api', identity: 'u', fetchImpl: r.fetchImpl })).allowed) api++;
       if ((await checkRateLimit({ policy: 'ipUnauthenticated', identity: 'ip:1.2.3.4', fetchImpl: r.fetchImpl })).allowed) ip++;
       if ((await checkRateLimit({ policy: 'auth', identity: 'ip:1.2.3.4', fetchImpl: r.fetchImpl })).allowed) auth++;
     }
-    // exactly a fraction of the normal limits (api 120/min -> 30, ipUnauthenticated 60/min -> 15, auth 10/15min -> 5)
-    expect(api).toBe(30); expect(ip).toBe(15); expect(auth).toBe(5);
+    vi.useRealTimers();
+    // exactly a fraction of the normal limits; within one second the per-second windows bind first:
+    // api 15/s -> 3, ipUnauthenticated 10/s -> 2, auth 10/15min -> 5
+    expect(api).toBe(3); expect(ip).toBe(2); expect(auth).toBe(5);
     // a different identity still gets service (degraded mode is per identity, not a global lockout)
     expect((await checkRateLimit({ policy: 'api', identity: 'someone-else', fetchImpl: r.fetchImpl })).allowed).toBe(true);
   });

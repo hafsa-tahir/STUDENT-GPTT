@@ -17,3 +17,4 @@ def verify_secret(provided, expected) -> bool:
 def input_within_limits(raw: str) -> bool:
     """Cheap guard so a caller cannot burn the (limited) ZeroGPU quota with huge prompts."""
     return isinstance(raw, str) and len(raw) <= MAX_PROMPT_CHARS
+

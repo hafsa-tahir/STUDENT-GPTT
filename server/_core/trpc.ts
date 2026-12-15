@@ -6,6 +6,7 @@ import { GENERIC_ERROR_MESSAGE, isSafeUserMessage } from "../security/errors";
 import { rateLimitGate, BUSY_MESSAGE, RATE_LIMIT_MESSAGE, TOKEN_BUDGET_MESSAGE } from "../security/enforce";
 import { runWithUser } from "../security/requestContext";
 import { checkRateLimit, getClientIp, rateLimitHeaders, type PolicyName } from "../security/rateLimit";
+import { floodGuard, floodLimitPerUser } from "../security/floodGuard";
 
 const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 
@@ -38,6 +39,11 @@ function applyRateLimitHeaders(ctx: TrpcContext, result: Parameters<typeof rateL
 const generalLimit = t.middleware(async ({ ctx, next }) => {
   const identity = ctx.user ? `u:${ctx.user.id}` : `ip:${getClientIp(ctx.req as any)}`;
   const policy: PolicyName = ctx.user ? "api" : "ipUnauthenticated";
+  // Per-account flood check before touching the database (an account flooding from many IPs is still capped).
+  if (ctx.user && !floodGuard.hit(identity, floodLimitPerUser())) {
+    applyRateLimitHeaders(ctx, { allowed: false, retryAfterSec: 1, limit: floodLimitPerUser(), remaining: 0, windowName: "second" });
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: RATE_LIMIT_MESSAGE });
+  }
   const result = await checkRateLimit({ policy, identity });
   if (!result.allowed) {
     applyRateLimitHeaders(ctx, result);

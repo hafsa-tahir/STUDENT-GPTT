@@ -34,7 +34,9 @@ const MIN = 60, HOUR = 3600, DAY = 86400;
 const w = (name: string, limit: number, windowSec: number): WindowDef => ({ name, limit, windowSec });
 
 export const POLICIES: Record<PolicyName, Policy> = {
-  api: { windows: [w('minute', 120, MIN)], expensive: false },
+  // Per-second windows stop bursts (e.g. 1000 req/s) across ALL instances; same database row, so no extra statements.
+  // A normal page load issues ~10 parallel requests, hence 15/s per user and 10/s per anonymous IP.
+  api: { windows: [w('minute', 120, MIN), w('second', 15, 1)], expensive: false },
   aiChat: { windows: [w('minute', 10, MIN), w('day', 100, DAY)], maxConcurrent: 2, expensive: true },
   notes: { windows: [w('hour', 10, HOUR), w('burst', 3, MIN)], maxConcurrent: 2, expensive: true },
   revision: { windows: [w('hour', 10, HOUR), w('burst', 3, MIN)], maxConcurrent: 2, expensive: true },
@@ -48,7 +50,7 @@ export const POLICIES: Record<PolicyName, Policy> = {
   tts: { windows: [w('minute', 20, MIN)], expensive: true },
   // These two protect login bootstrapping / failed-auth throttling: failing closed would lock everyone out.
   auth: { windows: [w('15min', 10, 15 * MIN)], expensive: false },
-  ipUnauthenticated: { windows: [w('minute', 60, MIN)], expensive: false },
+  ipUnauthenticated: { windows: [w('minute', 60, MIN), w('second', 10, 1)], expensive: false },
   // Per-user daily AI token budget (units = tokens), charged after each AI call from the provider's usage report.
   aiTokens: { windows: [w('day', 100_000, DAY)], expensive: true },
 };

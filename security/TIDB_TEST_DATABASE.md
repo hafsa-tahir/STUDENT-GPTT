@@ -1,4 +1,4 @@
-﻿# TiDB verification of the database-backed rate limiter — exact steps
+# TiDB verification of the database-backed rate limiter — exact steps
 
 **Status (honest):** the limiter, provider-quota reservation and authorization tests pass on **MariaDB 11.4.5** (local) and run in CI on **MySQL 8** (service container). They have **not been executed on TiDB**, because that needs a throw-away TiDB database that only the account owner can create. A *read-only* probe of the real cluster was done (see §1). Do §2–§3 once, before enabling the new code in production.
 

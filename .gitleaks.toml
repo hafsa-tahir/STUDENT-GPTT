@@ -18,3 +18,4 @@ paths = [
   '''(^|/)\.git/''',
   '''pnpm-lock\.yaml$''',
 ]
+

@@ -253,9 +253,11 @@ describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
       expect((await acquireConcurrency({ policy: "aiChat", identity: "u:1" })).acquired).toBe(false);
       expect((await checkRateLimit({ policy: "api", identity: "u:1" })).allowed).toBe(true); // cheap: degraded mode still serves...
       expect((await checkRateLimit({ policy: "ipUnauthenticated", identity: "ip:1.2.3.4" })).allowed).toBe(true);
-      let served = 0; // ...but only up to a quarter of the normal 120/min, so an outage is not an unlimited abuse window
+      let served = 0; // ...but only up to a quarter of the normal limits, so an outage is not an unlimited abuse window
+      vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-01-01T00:00:00.250Z"));
       for (let i = 0; i < 400; i++) if ((await checkRateLimit({ policy: "api", identity: "u:flood" })).allowed) served++;
-      expect(served).toBe(30);
+      vi.useRealTimers();
+      expect(served).toBe(3); // 15/s per user -> 25 % = 3 within one second (and at most 30 per minute)
     });
 
     it("never falls back to in-process counters: with a broken database the memory store is not used", async () => {

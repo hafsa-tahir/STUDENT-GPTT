@@ -1001,7 +1001,9 @@ var init_rateLimit = __esm({
     DAY = 86400;
     w = (name, limit, windowSec) => ({ name, limit, windowSec });
     POLICIES = {
-      api: { windows: [w("minute", 120, MIN)], expensive: false },
+      // Per-second windows stop bursts (e.g. 1000 req/s) across ALL instances; same database row, so no extra statements.
+      // A normal page load issues ~10 parallel requests, hence 15/s per user and 10/s per anonymous IP.
+      api: { windows: [w("minute", 120, MIN), w("second", 15, 1)], expensive: false },
       aiChat: { windows: [w("minute", 10, MIN), w("day", 100, DAY)], maxConcurrent: 2, expensive: true },
       notes: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
       revision: { windows: [w("hour", 10, HOUR), w("burst", 3, MIN)], maxConcurrent: 2, expensive: true },
@@ -1015,7 +1017,7 @@ var init_rateLimit = __esm({
       tts: { windows: [w("minute", 20, MIN)], expensive: true },
       // These two protect login bootstrapping / failed-auth throttling: failing closed would lock everyone out.
       auth: { windows: [w("15min", 10, 15 * MIN)], expensive: false },
-      ipUnauthenticated: { windows: [w("minute", 60, MIN)], expensive: false },
+      ipUnauthenticated: { windows: [w("minute", 60, MIN), w("second", 10, 1)], expensive: false },
       // Per-user daily AI token budget (units = tokens), charged after each AI call from the provider's usage report.
       aiTokens: { windows: [w("day", 1e5, DAY)], expensive: true }
     };
@@ -6153,6 +6155,44 @@ async function enforceHttpLimit(res, policy, identity, options = {}) {
 
 // server/_core/trpc.ts
 init_rateLimit();
+
+// server/security/floodGuard.ts
+var MAX_KEYS = 2e4;
+var FloodGuard = class {
+  slots = /* @__PURE__ */ new Map();
+  /** Counts one request for `key` and returns false when it exceeds `perSecond` in the current second. */
+  hit(key, perSecond, nowMs = Date.now()) {
+    const second = Math.floor(nowMs / 1e3);
+    const slot = this.slots.get(key);
+    if (!slot || slot.second !== second) {
+      if (this.slots.size >= MAX_KEYS) this.prune(second);
+      this.slots.set(key, { second, count: 1 });
+      return 1 <= perSecond;
+    }
+    slot.count++;
+    return slot.count <= perSecond;
+  }
+  prune(second) {
+    for (const [key, slot] of this.slots) if (slot.second !== second) this.slots.delete(key);
+    while (this.slots.size >= MAX_KEYS) {
+      const first = this.slots.keys().next().value;
+      if (first === void 0) break;
+      this.slots.delete(first);
+    }
+  }
+  reset() {
+    this.slots.clear();
+  }
+};
+var envInt2 = (name, fallback) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+};
+var floodLimitPerIp = () => envInt2("FLOOD_GUARD_IP_PER_SECOND", 40);
+var floodLimitPerUser = () => envInt2("RATE_LIMIT_API_SECOND", 15);
+var floodGuard = new FloodGuard();
+
+// server/_core/trpc.ts
 var isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 var t = initTRPC.context().create({
   transformer: superjson,
@@ -6177,6 +6217,10 @@ function applyRateLimitHeaders(ctx, result) {
 var generalLimit = t.middleware(async ({ ctx, next }) => {
   const identity = ctx.user ? `u:${ctx.user.id}` : `ip:${getClientIp(ctx.req)}`;
   const policy = ctx.user ? "api" : "ipUnauthenticated";
+  if (ctx.user && !floodGuard.hit(identity, floodLimitPerUser())) {
+    applyRateLimitHeaders(ctx, { allowed: false, retryAfterSec: 1, limit: floodLimitPerUser(), remaining: 0, windowName: "second" });
+    throw new TRPCError2({ code: "TOO_MANY_REQUESTS", message: RATE_LIMIT_MESSAGE });
+  }
   const result = await checkRateLimit({ policy, identity });
   if (!result.allowed) {
     applyRateLimitHeaders(ctx, result);
@@ -7122,6 +7166,20 @@ function createExpressApp() {
     }
     next();
   });
+  let lastFloodLog = 0;
+  app2.use((req, res, next) => {
+    if (!req.path.startsWith("/api") && !req.path.startsWith("/trpc")) return next();
+    if (req.path === "/api/maintenance/cleanup") return next();
+    const ip = getClientIp(req);
+    if (floodGuard.hit(`ip:${ip}`, floodLimitPerIp())) return next();
+    if (Date.now() - lastFloodLog > 1e4) {
+      lastFloodLog = Date.now();
+      logSecurityEvent("rate_limited", { policy: "floodGuardIp", window: "second", path: req.path.slice(0, 80) });
+    }
+    res.setHeader("Retry-After", "1");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(429).json({ error: "Too many requests. Please slow down.", retryAfterSeconds: 1 });
+  });
   const jsonParser = express.json({ limit: "1mb" });
   const urlencodedParser = express.urlencoded({ limit: "100kb", extended: true });
   app2.use((req, res, next) => UPLOAD_PATHS.has(req.path) ? next() : jsonParser(req, res, next));
@@ -7355,6 +7413,9 @@ function createExpressApp() {
   registerOAuthRoutes(app2);
   const trpcHandler = createExpressMiddleware({
     router: appRouter,
+    // The client uses httpLink (one call per HTTP request). Batching is disabled so one request can never carry
+    // hundreds of procedure calls past the per-request flood guard.
+    allowBatching: false,
     createContext,
     onError({ error, ctx }) {
       if (error.code === "INTERNAL_SERVER_ERROR") {

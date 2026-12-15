@@ -13,6 +13,7 @@ import { resolveApiUrl } from "./_core/urlResolver";
 import { corsMiddleware, securityHeadersMiddleware } from "./security/http";
 import { enforceHttpLimit } from "./security/enforce";
 import { chargeUsage, getClientIp } from "./security/rateLimit";
+import { floodGuard, floodLimitPerIp } from "./security/floodGuard";
 import { runCleanup } from "./security/maintenance";
 import { sharedSqlExecutor } from "./db";
 import { timingSafeEqual } from "node:crypto";
@@ -102,6 +103,23 @@ export function createExpressApp() {
       req.url = req.url.replace("/.netlify/functions/api", "/api");
     }
     next();
+  });
+
+  // FLOOD GUARD (first line of defence inside the app, after the edge firewall): per IP, per second, before body parsing,
+  // token verification or any database work. 1000 requests/second from one IP cost one Map lookup each and get 429.
+  let lastFloodLog = 0;
+  app.use((req, res, next) => {
+    if (!req.path.startsWith("/api") && !req.path.startsWith("/trpc")) return next();
+    if (req.path === "/api/maintenance/cleanup") return next();
+    const ip = getClientIp(req as any);
+    if (floodGuard.hit(`ip:${ip}`, floodLimitPerIp())) return next();
+    if (Date.now() - lastFloodLog > 10_000) {
+      lastFloodLog = Date.now();
+      logSecurityEvent("rate_limited", { policy: "floodGuardIp", window: "second", path: req.path.slice(0, 80) });
+    }
+    res.setHeader("Retry-After", "1");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(429).json({ error: "Too many requests. Please slow down.", retryAfterSeconds: 1 });
   });
 
   // Small global body limits. The upload route declares its own (larger, endpoint-specific) parsers below.
@@ -356,6 +374,9 @@ export function createExpressApp() {
   // tRPC API middleware mounted on all route variations
   const trpcHandler = createExpressMiddleware({
     router: appRouter,
+    // The client uses httpLink (one call per HTTP request). Batching is disabled so one request can never carry
+    // hundreds of procedure calls past the per-request flood guard.
+    allowBatching: false,
     createContext,
     onError({ error, ctx }) {
       if (error.code === "INTERNAL_SERVER_ERROR") {
