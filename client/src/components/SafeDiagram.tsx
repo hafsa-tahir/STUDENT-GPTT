@@ -132,7 +132,7 @@ interface SafeDiagramProps {
 
 /**
  * Renders an AI-generated Mermaid diagram using Mermaid's automatic layout engine (strict security,
- * pure SVG labels, no foreignObject, no dangerouslySetInnerHTML). Silently hides itself if syntax is invalid.
+ * pure SVG labels, no foreignObject, pure React elements with zero raw HTML injection). Silently hides itself if syntax is invalid.
  */
 export const SafeDiagram: React.FC<SafeDiagramProps> = ({ diagram, className = "" }) => {
   const reactId = useId().replace(/[^a-zA-Z0-9]/g, "");

@@ -3,6 +3,15 @@ import { filterGenuineQuote } from "../shared/quoteFilter";
 import { normalizeDiagram, sanitizeMermaidDiagram } from "../shared/safeDiagram";
 import { safeParseJSON } from "./_core/llm";
 import { repairCorruptedLatex } from "../client/src/components/MathRenderer";
+import {
+  cleanDocumentText,
+  deduplicateSections,
+  extractDocumentTitle,
+  findMissingSegments,
+  fixTruncatedSentence,
+  isFillerOrTocSection,
+  splitIntoSemanticSegments,
+} from "./notesQuality";
 
 describe("Research quote filtering", () => {
   it("drops placeholder quotes and Unknown/missing authors", () => {
@@ -69,3 +78,54 @@ describe("Safe Mermaid diagram sanitization", () => {
   });
 });
 
+
+describe("Notes quality pipeline (cleaning, title, semantic split, filler, deduplication, coverage)", () => {
+  const sampleDoc =
+    "[Page 1] Electric Potential of Continuous Charge Distributions Physics Notes Electric Potential due to Continuous Charge Distributions Detailed derivations for a Rod, a Ring and a Disk Contents 1 Foundations: what we are actually computing 1 1.1 What is electric potential? . . . . . . . . 1 2 Uniformly Charged Rod . . . . . . . 4 3 Uniformly Charged Ring . . . . . . . 6 4 Uniformly Charged Disk . . . . . . . 7 1 Foundations: what we are actually computing 1.1 Electric potential is measured in volts (J/C) and U = qV. [Page 2] Electric Potential of Continuous Charge Distributions Physics Notes 2 Uniformly Charged Rod 2.1 A thin rod of length L has linear charge density lambda = Q/L and field E = kQ/(a(a+L)). [Page 3] Electric Potential of Continuous Charge Distributions Physics Notes 3 Uniformly Charged Ring 3.1 A ring of radius R has axial potential V = kQ/sqrt(R^2+z^2). [Page 4] Electric Potential of Continuous Charge Distributions Physics Notes 4 Uniformly Charged Disk 4.1 Build the disk from rings: V = 2*pi*k*sigma*(sqrt(R^2+z^2) - |z|).";
+
+  it("extracts the real title from page 1 instead of the filename", () => {
+    expect(extractDocumentTitle(sampleDoc, "Electric_Potential_Rod_Ring_Disk_notessss.pdf")).toBe(
+      "Electric Potential due to Continuous Charge Distributions"
+    );
+  });
+
+  it("strips [Page N], repeated running headers, and TOC dot-leader blocks", () => {
+    const cleaned = cleanDocumentText(sampleDoc);
+    expect(cleaned).not.toContain("[Page 1]");
+    expect(cleaned).not.toContain("[Page 2]");
+    expect(cleaned).not.toContain("Physics Notes");
+    expect(cleaned).not.toContain(". . . .");
+  });
+
+  it("splits along major section boundaries so Rod, Ring, and Disk stay intact", () => {
+    const cleaned = cleanDocumentText(sampleDoc);
+    const segs = splitIntoSemanticSegments(cleaned, 4000);
+    const headings = segs.map(s => s.heading).join(" | ");
+    expect(headings).toContain("Foundations");
+    expect(headings).toContain("Uniformly Charged Rod");
+    expect(headings).toContain("Uniformly Charged Ring");
+    expect(headings).toContain("Uniformly Charged Disk");
+  });
+
+  it("rejects filler and TOC sections, deduplicates overlapping sections, and fixes cut-off sentences", () => {
+    expect(isFillerOrTocSection({ heading: "Contents", explanation: "1.1 Intro . . . . . 1", bullets: ["Fundamental concept detail."] })).toBe(true);
+    expect(fixTruncatedSentence("First sentence is complete. This predicts that the field")).toBe("First sentence is complete.");
+    const merged = deduplicateSections([
+      { heading: "Uniformly Charged Rod", explanation: "First rod explanation.", bullets: ["Linear density lambda = Q/L.", "Potential V = (kQ/L) ln((a+L)/a)."] },
+      { heading: "Uniformly Charged Rod Derivation", explanation: "Duplicate rod explanation.", bullets: ["Linear density lambda = Q/L.", "Field E = kQ/(a(a+L))."] },
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].bullets).toHaveLength(3);
+  });
+
+  it("detects missing major segments for coverage recovery", () => {
+    const segs = [
+      { heading: "2. Uniformly Charged Rod", text: "..." },
+      { heading: "4. Uniformly Charged Disk", text: "..." },
+    ];
+    const missing = findMissingSegments(segs, [
+      { heading: "Uniformly Charged Rod", explanation: "Rod derivation.", bullets: ["Linear density lambda = Q/L."] },
+    ]);
+    expect(missing.map(m => m.heading)).toEqual(["4. Uniformly Charged Disk"]);
+  });
+});

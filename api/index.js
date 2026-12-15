@@ -3417,7 +3417,7 @@ function sanitizeLatexAndNewlinesInJSON(input) {
         i++;
         continue;
       }
-      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to\b|nabla|neq|nu\b|not\b|notin|natural|nless|ngtr|nleq|ngeq|newline|neg\b|ni\b|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm\b)/.test(rest)) {
+      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to(?![a-zA-Z])|nabla|neq|nu(?![a-zA-Z])|not(?![a-zA-Z])|notin|natural|nless|ngtr|nleq|ngeq|newline|neg(?![a-zA-Z])|ni(?![a-zA-Z])|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm(?![a-zA-Z]))/.test(rest)) {
         out += "\\\\";
         i++;
         continue;
@@ -5455,6 +5455,249 @@ function normalizeDiagram(raw) {
   return title ? { title, mermaid } : { mermaid };
 }
 
+// server/notesQuality.ts
+function cleanDocumentText(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  let text4 = raw.replace(/\r\n/g, "\n");
+  const afterPageCounts = /* @__PURE__ */ new Map();
+  const pageHeaderRe = /\[Page\s+\d+\]\s*([^\n]{8,120}?)(?=\s+(?:\d+(?:\.\d+)?\s+[A-Z]|Example\b|Contents\b|Figure\b|Table\b|Section\b|\n|$))/g;
+  let m;
+  while ((m = pageHeaderRe.exec(text4)) !== null) {
+    const phrase = m[1].replace(/\s+/g, " ").trim();
+    if (phrase.length >= 10 && phrase.length <= 100) {
+      afterPageCounts.set(phrase, (afterPageCounts.get(phrase) ?? 0) + 1);
+    }
+  }
+  const runningHeaders = Array.from(afterPageCounts.entries()).filter(([, count]) => count >= 2).map(([phrase]) => phrase).sort((a, b) => b.length - a.length);
+  for (const header of runningHeaders) {
+    const esc = header.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    text4 = text4.replace(new RegExp(`\\[Page\\s+\\d+\\]\\s*${esc}\\s*`, "g"), "\n\n");
+    text4 = text4.replace(new RegExp(`(?<=^|\\n)${esc}(?=\\s|$)`, "g"), "");
+  }
+  text4 = text4.replace(/\[Page\s+\d+\]\s*/gi, "\n").replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "\n").replace(/\bPage\s+\d+\s+of\s+\d+\b/gi, "");
+  const tocStart = text4.search(/\b(?:Table\s+of\s+)?Contents\b/i);
+  if (tocStart !== -1 && tocStart < 2500) {
+    const windowStr = text4.slice(tocStart, tocStart + 4500);
+    const dotLeaderRe = /(?:\.\s*){4,}\d+\b/g;
+    let lastEnd = -1;
+    let dm;
+    while ((dm = dotLeaderRe.exec(windowStr)) !== null) {
+      lastEnd = dm.index + dm[0].length;
+    }
+    if (lastEnd > 0) {
+      text4 = (text4.slice(0, tocStart) + "\n\n" + text4.slice(tocStart + lastEnd)).trim();
+    }
+  }
+  text4 = text4.replace(/[^\n]{0,120}(?:\.\s*){5,}\d+\s*/g, " ");
+  text4 = text4.replace(/\bD\s+E\s+F\s+I\s+N\s+I\s+T\s+I\s+O\s+N\b/g, "DEFINITION:").replace(/\bK\s+E\s+Y\s+F\s+O\s+R\s+M\s+U\s+L\s+A\b/g, "KEY FORMULA:").replace(/\bW\s+O\s+R\s+K\s+E\s+D\s+E\s+X\s+A\s+M\s+P\s+L\s+E\b/g, "WORKED EXAMPLE:").replace(/\bE\s+X\s+A\s+M\s+T\s+I\s+P\b/g, "EXAM TIP:").replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  return text4;
+}
+function extractDocumentTitle(rawText, fallbackFilename) {
+  const head = (rawText || "").slice(0, 700).replace(/\r\n/g, "\n");
+  const beforeContents = head.split(/\b(?:Table\s+of\s+)?Contents\b|\n\s*1[\.\s]+[A-Z]/i)[0] ?? "";
+  const stripped = beforeContents.replace(/\[Page\s+\d+\]\s*/gi, "").replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "").trim();
+  const afterNotesLabel = stripped.match(/(?:Physics|Lecture|Study|Course|Class)\s+Notes\s+([A-Z][^\n]{10,110}?)(?:\s+Detailed\b|\s+By\b|\s+Author\b|\n|$)/i);
+  if (afterNotesLabel?.[1]) {
+    const candidate = afterNotesLabel[1].replace(/\s+/g, " ").trim();
+    if (candidate.length >= 12 && candidate.length <= 110) return candidate;
+  }
+  const firstLine = stripped.split(/\n/).map((l) => l.replace(/\s+/g, " ").trim()).find((l) => l.length >= 10 && l.length <= 110 && !/^(page\s+\d+|table of contents|contents|chapter\s+\d+)$/i.test(l));
+  if (firstLine) return firstLine;
+  return fallbackFilename.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").replace(/\bnotes{2,}\b/gi, "").replace(/\s{2,}/g, " ").trim() || "Study Notes";
+}
+function splitIntoSemanticSegments(cleanedText, maxChunkChars = 5200) {
+  const text4 = cleanedText.trim();
+  if (!text4) return [];
+  const headingRe = /(?:^|\n\s*|\.\s+|\d\s+)(\d{1,2})\s+([A-Z][A-Za-z&,'’\-:]{2,}(?:\s+[A-Za-z&,'’\-:()]{2,}){0,8})(?=\s+\d+\.\d+\b|\s+[A-Z][a-z]|\n|$)/g;
+  const hits = [];
+  let expectedMin = 1;
+  let m;
+  while ((m = headingRe.exec(text4)) !== null) {
+    const num = Number(m[1]);
+    const title = m[2].replace(/\s+/g, " ").trim();
+    if (num >= expectedMin && num <= expectedMin + 2 && num <= 15 && title.length >= 6 && !/^(?:kg|cm|mm|nm|m\/s|nC|uC|mC|V\b|N\b|J\b|C\b|Page\b|Figure\b|Table\b|Equation\b)/i.test(title)) {
+      const numOffset = m[0].indexOf(m[1]);
+      hits.push({ index: m.index + Math.max(0, numOffset), num, heading: `${num}. ${title}` });
+      expectedMin = num + 1;
+    }
+  }
+  const extraRe = /(?:^|\n|\.\s+)(Worked\s+Examples|Summary(?:\s+(?:Table|and\s+Comparison|of\s+Formulas))?|Comparison\s+Table)\b/gi;
+  while ((m = extraRe.exec(text4)) !== null) {
+    const idx = m.index + m[0].indexOf(m[1]);
+    if (!hits.some((h) => Math.abs(h.index - idx) < 120)) {
+      hits.push({ index: idx, num: 99, heading: m[1].trim() });
+    }
+  }
+  hits.sort((a, b) => a.index - b.index);
+  if (hits.length >= 2) {
+    const slices = [];
+    for (let i = 0; i < hits.length; i++) {
+      const start = i === 0 ? 0 : hits[i].index;
+      const end = i + 1 < hits.length ? hits[i + 1].index : text4.length;
+      const sliceText = text4.slice(start, end).trim();
+      if (sliceText.length < 60) continue;
+      if (sliceText.length <= maxChunkChars) {
+        slices.push({ heading: hits[i].heading, text: sliceText });
+      } else {
+        let pos2 = 0;
+        let part2 = 1;
+        while (pos2 < sliceText.length) {
+          let cut = Math.min(pos2 + maxChunkChars, sliceText.length);
+          if (cut < sliceText.length) {
+            const lastPeriod = sliceText.lastIndexOf(". ", cut);
+            if (lastPeriod > pos2 + maxChunkChars * 0.5) cut = lastPeriod + 1;
+          }
+          const sub = sliceText.slice(pos2, cut).trim();
+          if (sub.length >= 60) {
+            slices.push({
+              heading: part2 === 1 ? hits[i].heading : `${hits[i].heading} (Part ${part2})`,
+              text: sub
+            });
+            part2++;
+          }
+          pos2 = cut;
+        }
+      }
+    }
+    if (slices.length > 0) return slices;
+  }
+  const fallback = [];
+  let pos = 0;
+  let part = 1;
+  while (pos < text4.length && fallback.length < 8) {
+    let cut = Math.min(pos + maxChunkChars, text4.length);
+    if (cut < text4.length) {
+      const lastPeriod = text4.lastIndexOf(". ", cut);
+      if (lastPeriod > pos + maxChunkChars * 0.5) cut = lastPeriod + 1;
+    }
+    const sub = text4.slice(pos, cut).trim();
+    if (sub.length >= 80) {
+      fallback.push({ heading: `Part ${part++}`, text: sub });
+    }
+    pos = cut;
+  }
+  return fallback;
+}
+var FILLER_PHRASE_RE = /^(?:fundamental concept detail\.?|detailed academic explanation\.?|key concept\.?|core academic principles and foundational mechanisms|summary of critical insights|primary terminology and baseline concepts|table of contents|contents)$/i;
+var DOT_LEADER_RE = /(?:\.\s*){5,}\d+/;
+function isFillerOrTocSection(sec) {
+  const h = (sec.heading || "").trim();
+  const e = (sec.explanation || "").trim();
+  if (!h || /^(?:table of contents|contents|notes:\s*whole)$/i.test(h)) return true;
+  if (DOT_LEADER_RE.test(h) || DOT_LEADER_RE.test(e)) return true;
+  if (FILLER_PHRASE_RE.test(e)) return true;
+  const realBullets = (sec.bullets || []).filter((b) => {
+    const t2 = b.trim();
+    return t2.length >= 12 && !FILLER_PHRASE_RE.test(t2) && !DOT_LEADER_RE.test(t2);
+  });
+  if (realBullets.length === 0) return true;
+  if (e.length < 30 && realBullets.length < 2) return true;
+  return false;
+}
+function fixTruncatedSentence(value) {
+  const s = (value || "").trim();
+  if (!s) return s;
+  if (/[.!?:)\]$"'”’`]$/.test(s)) return s;
+  const lastEnd = Math.max(s.lastIndexOf(". "), s.lastIndexOf("? "), s.lastIndexOf("! "));
+  if (lastEnd >= Math.floor(s.length * 0.45)) {
+    return s.slice(0, lastEnd + 1).trim();
+  }
+  return `${s}.`;
+}
+var STOP_WORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "into",
+  "that",
+  "this",
+  "what",
+  "how",
+  "why",
+  "section",
+  "part",
+  "derivation",
+  "setup",
+  "checks",
+  "overview",
+  "introduction",
+  "notes",
+  "of",
+  "on",
+  "in",
+  "to",
+  "a",
+  "an"
+]);
+function headingTokens(heading) {
+  return new Set(
+    heading.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w2) => w2.length >= 3 && !STOP_WORDS.has(w2))
+  );
+}
+function deduplicateSections(sections) {
+  const merged = [];
+  for (const sec of sections) {
+    const cleanBullets = sec.bullets.map((b) => fixTruncatedSentence(b)).filter((b) => b.length >= 12 && !FILLER_PHRASE_RE.test(b) && !DOT_LEADER_RE.test(b));
+    const cleanSec = {
+      ...sec,
+      explanation: fixTruncatedSentence(sec.explanation),
+      bullets: cleanBullets
+    };
+    if (isFillerOrTocSection(cleanSec)) continue;
+    const tokens = headingTokens(cleanSec.heading);
+    const existing = merged.find((m) => {
+      if (m.heading.toLowerCase() === cleanSec.heading.toLowerCase()) return true;
+      const mTokens = headingTokens(m.heading);
+      if (tokens.size === 0 || mTokens.size === 0) return false;
+      let shared = 0;
+      tokens.forEach((t2) => {
+        if (mTokens.has(t2)) shared++;
+      });
+      const jaccard = shared / (tokens.size + mTokens.size - shared);
+      return jaccard >= 0.7;
+    });
+    if (!existing) {
+      merged.push(cleanSec);
+    } else {
+      for (const b of cleanSec.bullets) {
+        const key = b.toLowerCase().slice(0, 60);
+        if (existing.bullets.length < 10 && !existing.bullets.some((eb) => eb.toLowerCase().slice(0, 60) === key)) {
+          existing.bullets.push(b);
+        }
+      }
+      if (!existing.diagram && cleanSec.diagram) {
+        existing.diagram = cleanSec.diagram;
+      }
+    }
+  }
+  return merged;
+}
+function findMissingSegments(segments, sections) {
+  if (segments.length <= 1) return [];
+  const allOutputText = sections.map((s) => `${s.heading} ${s.explanation} ${s.bullets.join(" ")}`).join(" ").toLowerCase();
+  const tokenFreq = /* @__PURE__ */ new Map();
+  const segTokens = segments.map((s) => headingTokens(s.heading));
+  for (const set of segTokens) {
+    set.forEach((t2) => tokenFreq.set(t2, (tokenFreq.get(t2) ?? 0) + 1));
+  }
+  const missing = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (/^Part\s+\d+$/i.test(seg.heading)) continue;
+    const tokens = segTokens[i];
+    if (tokens.size === 0) continue;
+    const uniqueTokens = Array.from(tokens).filter((t2) => (tokenFreq.get(t2) ?? 0) === 1);
+    const checkList = uniqueTokens.length > 0 ? uniqueTokens : Array.from(tokens);
+    const hits = checkList.filter((t2) => allOutputText.includes(t2)).length;
+    if (hits / checkList.length < 0.5) {
+      missing.push(seg);
+    }
+  }
+  return missing;
+}
+
 // server/notesService.ts
 function database2(value) {
   if (!value) throw new Error("The database connection is not available.");
@@ -5485,7 +5728,8 @@ Requested Scope: ${input.scopeType} \u2014 ${input.scopeLabel}`
     throw new Error("The selected PDF document could not be found or is not ready.");
   }
   const rawName = document[0].originalName || "Document";
-  const cleanDocName = rawName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim();
+  const rawExtracted = (document[0].extractedText || "").trim();
+  const cleanDocName = extractDocumentTitle(rawExtracted, rawName);
   const isWhole = input.scopeType === "document" || !input.scopeLabel || input.scopeLabel.trim().toLowerCase() === "whole" || input.scopeLabel.trim().toLowerCase() === "all" || input.scopeLabel.trim().toLowerCase().includes("complete") || input.scopeLabel.trim().toLowerCase().includes("whole book") || input.scopeLabel.trim().toLowerCase().includes("all chapters");
   let chunks = [];
   if (isWhole) {
@@ -5536,7 +5780,7 @@ Requested Scope: ${input.scopeType} \u2014 ${input.scopeLabel}`
     contentText = mergedParts.join("\n\n").trim();
     if (!contentText) contentText = fullExtracted;
   }
-  contentText = contentText.replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "").replace(/\bD\s+E\s+F\s+I\s+N\s+I\s+T\s+I\s+O\s+N\b/g, "DEFINITION:").replace(/\bK\s+E\s+Y\s+F\s+O\s+R\s+M\s+U\s+L\s+A\b/g, "KEY FORMULA:").replace(/\bW\s+O\s+R\s+K\s+E\s+D\s+E\s+X\s+A\s+M\s+P\s+L\s+E\b/g, "WORKED EXAMPLE:").replace(/\bE\s+X\s+A\s+M\s+T\s+I\s+P\b/g, "EXAM TIP:").trim();
+  contentText = cleanDocumentText(contentText);
   const promptContext = `Document Name: ${document[0].originalName} (${cleanDocName})
 Requested Study Scope: ${input.scopeType} - ${isWhole ? "Complete Document From Start to Finish (A to Z)" : input.scopeLabel}
 
@@ -5634,11 +5878,12 @@ function normalizeNotesContent(raw, source) {
   for (const item of rawSections) {
     if (item && typeof item === "object") {
       const heading = typeof item.heading === "string" && item.heading.trim() ? item.heading.trim() : typeof item.title === "string" && item.title.trim() ? item.title.trim() : "Key Concept";
-      const explanation = typeof item.explanation === "string" && item.explanation.trim() ? item.explanation.trim() : typeof item.description === "string" && item.description.trim() ? item.description.trim() : "Detailed academic explanation.";
-      const bullets = Array.isArray(item.bullets) ? item.bullets.map((b) => String(b).trim()).filter(Boolean) : Array.isArray(item.points) ? item.points.map((p) => String(p).trim()).filter(Boolean) : ["Fundamental concept detail."];
+      const explanation = typeof item.explanation === "string" && item.explanation.trim() ? fixTruncatedSentence(item.explanation.trim()) : typeof item.description === "string" && item.description.trim() ? fixTruncatedSentence(item.description.trim()) : "";
+      const bullets = Array.isArray(item.bullets) ? item.bullets.map((b) => fixTruncatedSentence(String(b).trim())).filter(Boolean) : Array.isArray(item.points) ? item.points.map((p) => fixTruncatedSentence(String(p).trim())).filter(Boolean) : [];
       const diagram = normalizeDiagram(item.diagram);
-      if (!isGenericSection(heading, bullets) && bullets.length > 0) {
-        sections.push({ heading, explanation, bullets, ...diagram ? { diagram } : {} });
+      const candidate = { heading, explanation, bullets, ...diagram ? { diagram } : {} };
+      if (!isGenericSection(heading, bullets) && !isFillerOrTocSection(candidate)) {
+        sections.push(candidate);
       }
     }
   }
@@ -5673,20 +5918,23 @@ CRITICAL INSTRUCTIONS:
 1. EXHAUSTIVE COVERAGE: Read the provided document text completely. Include EVERY key concept, definition, mechanism, formula, equation, theorem, process, principle, and worked example present in the text. No significant concept or detail from the source text should be omitted.
 2. STRUCTURED BY TOPIC/HEADING: Organize the notes into clear, logical, sequential sections corresponding to the headings, parts, and themes in the document.
 3. IN-DEPTH EXPLANATIONS: For each section, provide a thorough, articulate academic explanation (not just a one-liner).
-4. MATHEMATICAL DERIVATIONS & FORMULAS (LIKE CHATGPT / CLAUDE):
+4. MATHEMATICAL & SCIENTIFIC FIDELITY (ZERO TOLERANCE FOR ALGEBRA/SIGN/UNIT ERRORS):
    - Typeset all mathematical and physics expressions using standard LaTeX delimiters:
      * Inline math: use single dollar signs, e.g., $q = n e$, $	au = \vec{p} 	imes \vec{E}$, $U = -\vec{p} cdot \vec{E}$.
      * Key equations & derivations: use display math with double dollar signs on separate lines, e.g.:
        $$E_{	ext{axis}} = \frac{2kqd}{(z^2 - d^2/4)^2} approx \frac{2kp}{z^3} quad (z gg d)$$
-   - For mathematical derivations or worked problems, present them step-by-step:
-     * Step 1: Starting fundamental law or setup equation
-     * Step 2: Component breakdown or geometric symmetry (which components cancel vs add)
-     * Step 3: Algebraic steps with intermediate substitutions
-     * Step 4: Far-field approximations or boundary conditions
-     * Step 5: Final boxed/highlighted result with direction and SI units
-   - NEVER output messy unspaced equations or run-on algebra blobs. Always write lucid, well-spaced derivations.
-5. DETAILED BULLET POINTS: Under each section, include detailed, high-yield bullet points capturing formulas, nuances, quantitative values, steps, and exact terminology from the text.
-6. GROUNDED IN TRUTH: Rely strictly on the supplied document. Do not invent details. Do not use generic template filler or phrases like "Notes: whole".
+   - COPY FORMULAS EXACTLY FROM THE SOURCE TEXT. Verify dimensions/units on every formula \u2014 never add or drop a factor (e.g. never add an extra length $L$ that breaks units).
+   - PRESERVE NUMERICAL SUBSTITUTIONS EXACTLY AS WRITTEN IN THE SOURCE: double-check numerator vs denominator so the expression evaluates to the stated numerical answer.
+   - CHECK VECTOR DIRECTIONS AND PHYSICAL CONSISTENCY: e.g. $mathbf{E} = -
+abla V$ means $mathbf{E}$ is perpendicular to equipotential surfaces and parallel to $-
+abla V$ (never contradict $mathbf{E} = -
+abla V$ by writing $mathbf{E} perp 
+abla V$).
+   - ALWAYS STATE SIGN/DOMAIN CONDITIONS from the source (e.g. "for $Q > 0$", "when $z gg R$", exact integration limits).
+   - For mathematical derivations or worked problems, present them step-by-step with SI units and far-field/limiting checks.
+   - NEVER leave a sentence cut off mid-thought: every explanation and bullet MUST end with proper punctuation.
+5. DETAILED BULLET POINTS & NO FILLER: Under each section, include detailed, high-yield bullet points capturing formulas, nuances, quantitative values, worked examples, summary tables, and exact terminology from the text. NEVER output placeholder text ("Fundamental concept detail", "Core academic principles...") or paste the Table of Contents as a section.
+6. GROUNDED IN TRUTH & NO DUPLICATION: Rely strictly on the supplied document. Cover each topic ONCE under its proper heading \u2014 never repeat the same derivation across multiple sections. Do not invent details.
 7. RETURN VALID JSON: Return a JSON object with:
    - "overview": A thorough 2-3 paragraph academic overview of the entire material.
    - "sections": An array of 4 to 10 detailed sections, each with:
@@ -5704,74 +5952,94 @@ ${wrapUntrusted(source.promptContext, "DOCUMENT")}`;
   let content2;
   let modelUsed = "studentgpt-academic-engine";
   const fullDocText = (source.fullText || "").trim();
-  const segmentSize = 3600;
-  const rawSegments = [];
-  if (fullDocText.length > segmentSize) {
-    for (let pos = 0; pos < Math.min(fullDocText.length, 25e3); pos += segmentSize) {
-      const slice = fullDocText.slice(pos, pos + segmentSize).trim();
-      if (slice.length > 80) rawSegments.push(slice);
-    }
-  } else if (fullDocText.length > 0) {
-    rawSegments.push(fullDocText);
-  }
-  if (rawSegments.length > 1) {
-    const mergedSections = [];
-    const mergedReminders = [];
-    let combinedOverview = "";
-    for (let idx = 0; idx < rawSegments.length; idx++) {
-      const segText = rawSegments[idx];
-      const segPrompt = `Document Name: ${source.originalName} (${source.docName})
-Part ${idx + 1} of ${rawSegments.length} (Exhaustive Word-by-Word Section Coverage):
-Read this part of the document completely. Capture EVERY heading, definition, constant, formula ($...$ and $$...$$), step-by-step derivation, and worked example in this part. Do NOT summarize briefly\u2014write detailed, textbook-quality notes!
+  const semanticSegments = splitIntoSemanticSegments(fullDocText, 5200);
+  const outlineSummary = semanticSegments.map((s, i) => `${i + 1}. ${s.heading}`).join("\n");
+  const runSegment = async (seg, idx, total, isRecovery = false) => {
+    const segPrompt = `Document Title: ${cleanTitle}
+Full Document Outline (for context ONLY \u2014 do NOT repeat sections belonging to other parts):
+${outlineSummary}
+
+Assigned Section (${idx + 1} of ${total}): ${seg.heading}
+${isRecovery ? "RECOVERY PASS: This major section was missed in the first pass. Cover it completely and accurately.\n" : ""}Read ONLY this assigned section carefully. Capture EVERY definition, unit, exact formula ($...$ / $$...$$), substitution, limiting case, summary table row, and worked example in this section. Copy numerical substitutions verbatim so the math evaluates to the exact stated answer. Every sentence must be complete.
 
 Return ONLY a valid JSON object with:
-- "overview": "${idx === 0 ? "Write a thorough 4-sentence academic overview of this document" : "Write a 2-sentence summary of this part"}"
-- "sections": Array of 2 to 4 exhaustive sections covering every topic in this part, each with:
-  * "heading": Specific section/topic title from the text
-  * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
-  * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
+- "overview": "Write a 2-sentence summary of the concepts covered in this assigned section"
+- "sections": Array of 1 to 3 thorough, non-overlapping sections covering ONLY the assigned text below, each with:
+  * "heading": Specific section/topic title from the text (no "[Page N]" or Table of Contents)
+  * "explanation": Detailed 3-to-5 sentence explanation of the theory, physical/logical intuition, and derivation strategy
+  * "bullets": Array of 4 to 8 complete, full-sentence bullet points containing every definition, unit, exact formula, condition (e.g. Q > 0), and worked example calculation from this section
   * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR
   A["Input"] --> B["Process"] --> C["Result"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, plain text labels in double quotes, NO HTML or raw SVG)
-- "revisionReminders": Array of 2 active recall questions from this part
+- "revisionReminders": Array of 1 to 2 active recall questions from this section
 
-DOCUMENT PART ${idx + 1} CONTENT:
-${wrapUntrusted(segText, "DOCUMENT")}`;
+ASSIGNED SECTION CONTENT:
+${wrapUntrusted(seg.text, "DOCUMENT")}`;
+    const segResp = await invokeLLM({
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: segPrompt }
+      ],
+      response_format: { type: "json_object" },
+      maxTokens: 2800
+    });
+    if (segResp?.model) modelUsed = segResp.model;
+    const parsedSeg = safeParseJSON(text3(segResp?.choices?.[0]?.message?.content), {});
+    return normalizeNotesContent(parsedSeg, { ...source, fullText: "" });
+  };
+  if (semanticSegments.length > 1) {
+    const rawMergedSections = [];
+    const mergedReminders = [];
+    const partOverviews = [];
+    for (let idx = 0; idx < semanticSegments.length; idx++) {
       try {
-        const segResp = await invokeLLM({
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: segPrompt }
-          ],
-          response_format: { type: "json_object" },
-          maxTokens: 2200
-        });
-        if (segResp?.model) modelUsed = segResp.model;
-        const parsedSeg = safeParseJSON(text3(segResp?.choices?.[0]?.message?.content), {});
-        const normalizedSeg = normalizeNotesContent(parsedSeg, source);
-        if (idx === 0 && normalizedSeg.overview) {
-          combinedOverview = normalizedSeg.overview;
+        const normalizedSeg = await runSegment(semanticSegments[idx], idx, semanticSegments.length);
+        if (normalizedSeg.overview && !normalizedSeg.overview.startsWith("Academic study notes covering")) {
+          partOverviews.push(normalizedSeg.overview);
         }
-        for (const sec of normalizedSeg.sections) {
-          if (!mergedSections.some((existing) => existing.heading.toLowerCase() === sec.heading.toLowerCase())) {
-            mergedSections.push(sec);
-          }
-        }
+        rawMergedSections.push(...normalizedSeg.sections);
         for (const rem of normalizedSeg.revisionReminders) {
           if (mergedReminders.length < 6 && !mergedReminders.includes(rem)) {
             mergedReminders.push(rem);
           }
         }
       } catch (segErr) {
-        console.warn(`Segment ${idx + 1}/${rawSegments.length} failed in generateStudyNotes:`, segErr);
+        console.warn(`Segment ${idx + 1}/${semanticSegments.length} failed in generateStudyNotes:`, segErr);
       }
     }
+    const missingSegments = findMissingSegments(semanticSegments, rawMergedSections);
+    for (const missingSeg of missingSegments.slice(0, 2)) {
+      try {
+        const segIdx = semanticSegments.indexOf(missingSeg);
+        const recovered = await runSegment(missingSeg, segIdx >= 0 ? segIdx : 0, semanticSegments.length, true);
+        rawMergedSections.push(...recovered.sections);
+        if (recovered.overview && !recovered.overview.startsWith("Academic study notes covering")) {
+          partOverviews.push(recovered.overview);
+        }
+      } catch (recErr) {
+        console.warn(`Recovery pass for "${missingSeg.heading}" failed:`, recErr);
+      }
+    }
+    let diagramCount = 0;
+    const mergedSections = deduplicateSections(rawMergedSections).map((sec) => {
+      if (sec.diagram) {
+        if (diagramCount < 2) {
+          diagramCount++;
+          return sec;
+        }
+        const { diagram: _drop, ...rest } = sec;
+        return rest;
+      }
+      return sec;
+    });
     if (mergedSections.length > 0) {
+      const coveredTitles = mergedSections.map((s) => s.heading).join("; ");
+      const combinedOverview = partOverviews.length > 1 ? `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}. ${partOverviews.slice(0, 3).join(" ")}` : partOverviews[0] || `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}.`;
       content2 = {
-        overview: combinedOverview || `Exhaustive A-to-Z study notes for ${source.docName}, covering all ${rawSegments.length} parts of the document from start to finish.`,
+        overview: fixTruncatedSentence(combinedOverview),
         sections: mergedSections,
         revisionReminders: mergedReminders.length >= 2 ? mergedReminders : [
-          `Review all definitions, formulas, and derivations across ${source.docName}`,
-          `Re-work every solved problem from Part 1 through Part ${rawSegments.length} without looking at the solution`
+          `Review all definitions, formulas, and derivations across ${cleanTitle}`,
+          `Re-work every solved problem from start to finish without looking at the solution`
         ]
       };
     }

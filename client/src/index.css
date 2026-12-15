@@ -176,3 +176,14 @@
     }
   }
 }
+
+/* Prevent KaTeX from doubling every equation when users copy text or print/export Notes to PDF */
+.katex .katex-mathml {
+  user-select: none;
+  -webkit-user-select: none;
+}
+@media print {
+  .katex .katex-mathml {
+    display: none !important;
+  }
+}

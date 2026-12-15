@@ -22,7 +22,7 @@ export function repairCorruptedLatex(formula: string): string {
   return formula
     .replace(/\u0008(?=[a-zA-Z])/g, "\\b")
     .replace(/\u000c(?=[a-zA-Z])/g, "\\f")
-    .replace(/\t(?=(?:au|imes|ext|extbf|extit|extrm|heta|an|anh|ilde|riangle|op|frac|iny|o\b))/g, "\\t")
+    .replace(/\t(?=(?:au|imes|ext|extbf|extit|extrm|heta|an|anh|ilde|riangle|op|frac|iny|o(?![a-zA-Z])))/g, "\\t")
     .replace(/\r(?=(?:ho|ight|ightarrow|angle|ceil|floor|brace|brack|m\b))/g, "\\r");
 }
 

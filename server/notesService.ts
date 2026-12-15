@@ -4,6 +4,15 @@ import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
 import { wrapUntrusted } from "./security/promptSafety";
 import { normalizeDiagram, type DiagramSpec } from "../shared/safeDiagram";
+import {
+  cleanDocumentText,
+  deduplicateSections,
+  extractDocumentTitle,
+  findMissingSegments,
+  fixTruncatedSentence,
+  isFillerOrTocSection,
+  splitIntoSemanticSegments,
+} from "./notesQuality";
 
 function database<T>(value: T | null): T {
   if (!value) throw new Error("The database connection is not available.");
@@ -63,7 +72,8 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
   }
 
   const rawName = document[0].originalName || "Document";
-  const cleanDocName = rawName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim();
+  const rawExtracted = ((document[0] as any).extractedText || "").trim();
+  const cleanDocName = extractDocumentTitle(rawExtracted, rawName);
 
   const isWhole =
     input.scopeType === "document" ||
@@ -149,14 +159,8 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
     if (!contentText) contentText = fullExtracted;
   }
 
-  // Clean common scan/PDF headers and spaced-out slide watermarks
-  contentText = contentText
-    .replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "")
-    .replace(/\bD\s+E\s+F\s+I\s+N\s+I\s+T\s+I\s+O\s+N\b/g, "DEFINITION:")
-    .replace(/\bK\s+E\s+Y\s+F\s+O\s+R\s+M\s+U\s+L\s+A\b/g, "KEY FORMULA:")
-    .replace(/\bW\s+O\s+R\s+K\s+E\s+D\s+E\s+X\s+A\s+M\s+P\s+L\s+E\b/g, "WORKED EXAMPLE:")
-    .replace(/\bE\s+X\s+A\s+M\s+T\s+I\s+P\b/g, "EXAM TIP:")
-    .trim();
+  // Strip [Page N] markers, repeated running headers, Table-of-Contents dot-leader blocks, and scan watermarks
+  contentText = cleanDocumentText(contentText);
 
   const promptContext = `Document Name: ${document[0].originalName} (${cleanDocName})
 Requested Study Scope: ${input.scopeType} - ${isWhole ? "Complete Document From Start to Finish (A to Z)" : input.scopeLabel}
@@ -335,20 +339,21 @@ function normalizeNotesContent(raw: unknown, source: ResolvedSource) {
             : "Key Concept";
       const explanation =
         typeof item.explanation === "string" && item.explanation.trim()
-          ? item.explanation.trim()
+          ? fixTruncatedSentence(item.explanation.trim())
           : typeof item.description === "string" && item.description.trim()
-            ? item.description.trim()
-            : "Detailed academic explanation.";
+            ? fixTruncatedSentence(item.description.trim())
+            : "";
       const bullets = Array.isArray(item.bullets)
-        ? item.bullets.map((b: unknown) => String(b).trim()).filter(Boolean)
+        ? item.bullets.map((b: unknown) => fixTruncatedSentence(String(b).trim())).filter(Boolean)
         : Array.isArray(item.points)
-          ? item.points.map((p: unknown) => String(p).trim()).filter(Boolean)
-          : ["Fundamental concept detail."];
+          ? item.points.map((p: unknown) => fixTruncatedSentence(String(p).trim())).filter(Boolean)
+          : [];
 
       const diagram = normalizeDiagram(item.diagram);
+      const candidate = { heading, explanation, bullets, ...(diagram ? { diagram } : {}) };
 
-      if (!isGenericSection(heading, bullets) && bullets.length > 0) {
-        sections.push({ heading, explanation, bullets, ...(diagram ? { diagram } : {}) });
+      if (!isGenericSection(heading, bullets) && !isFillerOrTocSection(candidate)) {
+        sections.push(candidate);
       }
     }
   }
@@ -398,20 +403,19 @@ CRITICAL INSTRUCTIONS:
 1. EXHAUSTIVE COVERAGE: Read the provided document text completely. Include EVERY key concept, definition, mechanism, formula, equation, theorem, process, principle, and worked example present in the text. No significant concept or detail from the source text should be omitted.
 2. STRUCTURED BY TOPIC/HEADING: Organize the notes into clear, logical, sequential sections corresponding to the headings, parts, and themes in the document.
 3. IN-DEPTH EXPLANATIONS: For each section, provide a thorough, articulate academic explanation (not just a one-liner).
-4. MATHEMATICAL DERIVATIONS & FORMULAS (LIKE CHATGPT / CLAUDE):
+4. MATHEMATICAL & SCIENTIFIC FIDELITY (ZERO TOLERANCE FOR ALGEBRA/SIGN/UNIT ERRORS):
    - Typeset all mathematical and physics expressions using standard LaTeX delimiters:
      * Inline math: use single dollar signs, e.g., $q = n e$, $\tau = \vec{p} \times \vec{E}$, $U = -\vec{p} \cdot \vec{E}$.
      * Key equations & derivations: use display math with double dollar signs on separate lines, e.g.:
        $$E_{\text{axis}} = \frac{2kqd}{(z^2 - d^2/4)^2} \approx \frac{2kp}{z^3} \quad (z \gg d)$$
-   - For mathematical derivations or worked problems, present them step-by-step:
-     * Step 1: Starting fundamental law or setup equation
-     * Step 2: Component breakdown or geometric symmetry (which components cancel vs add)
-     * Step 3: Algebraic steps with intermediate substitutions
-     * Step 4: Far-field approximations or boundary conditions
-     * Step 5: Final boxed/highlighted result with direction and SI units
-   - NEVER output messy unspaced equations or run-on algebra blobs. Always write lucid, well-spaced derivations.
-5. DETAILED BULLET POINTS: Under each section, include detailed, high-yield bullet points capturing formulas, nuances, quantitative values, steps, and exact terminology from the text.
-6. GROUNDED IN TRUTH: Rely strictly on the supplied document. Do not invent details. Do not use generic template filler or phrases like "Notes: whole".
+   - COPY FORMULAS EXACTLY FROM THE SOURCE TEXT. Verify dimensions/units on every formula — never add or drop a factor (e.g. never add an extra length $L$ that breaks units).
+   - PRESERVE NUMERICAL SUBSTITUTIONS EXACTLY AS WRITTEN IN THE SOURCE: double-check numerator vs denominator so the expression evaluates to the stated numerical answer.
+   - CHECK VECTOR DIRECTIONS AND PHYSICAL CONSISTENCY: e.g. $\mathbf{E} = -\nabla V$ means $\mathbf{E}$ is perpendicular to equipotential surfaces and parallel to $-\nabla V$ (never contradict $\mathbf{E} = -\nabla V$ by writing $\mathbf{E} \perp \nabla V$).
+   - ALWAYS STATE SIGN/DOMAIN CONDITIONS from the source (e.g. "for $Q > 0$", "when $z \gg R$", exact integration limits).
+   - For mathematical derivations or worked problems, present them step-by-step with SI units and far-field/limiting checks.
+   - NEVER leave a sentence cut off mid-thought: every explanation and bullet MUST end with proper punctuation.
+5. DETAILED BULLET POINTS & NO FILLER: Under each section, include detailed, high-yield bullet points capturing formulas, nuances, quantitative values, worked examples, summary tables, and exact terminology from the text. NEVER output placeholder text ("Fundamental concept detail", "Core academic principles...") or paste the Table of Contents as a section.
+6. GROUNDED IN TRUTH & NO DUPLICATION: Rely strictly on the supplied document. Cover each topic ONCE under its proper heading — never repeat the same derivation across multiple sections. Do not invent details.
 7. RETURN VALID JSON: Return a JSON object with:
    - "overview": A thorough 2-3 paragraph academic overview of the entire material.
    - "sections": An array of 4 to 10 detailed sections, each with:
@@ -431,77 +435,108 @@ ${wrapUntrusted(source.promptContext, "DOCUMENT")}`;
   let modelUsed = "studentgpt-academic-engine";
 
   const fullDocText = (source.fullText || "").trim();
-  const segmentSize = 3600;
-  const rawSegments: string[] = [];
-  if (fullDocText.length > segmentSize) {
-    for (let pos = 0; pos < Math.min(fullDocText.length, 25000); pos += segmentSize) {
-      const slice = fullDocText.slice(pos, pos + segmentSize).trim();
-      if (slice.length > 80) rawSegments.push(slice);
-    }
-  } else if (fullDocText.length > 0) {
-    rawSegments.push(fullDocText);
-  }
+  // Split on semantic major section boundaries (NOT blind 3600-char slices that chop derivations in half)
+  const semanticSegments = splitIntoSemanticSegments(fullDocText, 5200);
+  const outlineSummary = semanticSegments.map((s, i) => `${i + 1}. ${s.heading}`).join("\n");
 
-  if (rawSegments.length > 1) {
-    const mergedSections: Array<{ heading: string; explanation: string; bullets: string[]; diagram?: DiagramSpec }> = [];
-    const mergedReminders: string[] = [];
-    let combinedOverview = "";
+  const runSegment = async (seg: { heading: string; text: string }, idx: number, total: number, isRecovery = false) => {
+    const segPrompt = `Document Title: ${cleanTitle}
+Full Document Outline (for context ONLY — do NOT repeat sections belonging to other parts):
+${outlineSummary}
 
-    for (let idx = 0; idx < rawSegments.length; idx++) {
-      const segText = rawSegments[idx];
-      const segPrompt = `Document Name: ${source.originalName} (${source.docName})
-Part ${idx + 1} of ${rawSegments.length} (Exhaustive Word-by-Word Section Coverage):
-Read this part of the document completely. Capture EVERY heading, definition, constant, formula ($...$ and $$...$$), step-by-step derivation, and worked example in this part. Do NOT summarize briefly—write detailed, textbook-quality notes!
+Assigned Section (${idx + 1} of ${total}): ${seg.heading}
+${isRecovery ? "RECOVERY PASS: This major section was missed in the first pass. Cover it completely and accurately.\n" : ""}Read ONLY this assigned section carefully. Capture EVERY definition, unit, exact formula ($...$ / $$...$$), substitution, limiting case, summary table row, and worked example in this section. Copy numerical substitutions verbatim so the math evaluates to the exact stated answer. Every sentence must be complete.
 
 Return ONLY a valid JSON object with:
-- "overview": "${idx === 0 ? "Write a thorough 4-sentence academic overview of this document" : "Write a 2-sentence summary of this part"}"
-- "sections": Array of 2 to 4 exhaustive sections covering every topic in this part, each with:
-  * "heading": Specific section/topic title from the text
-  * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
-  * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
+- "overview": "Write a 2-sentence summary of the concepts covered in this assigned section"
+- "sections": Array of 1 to 3 thorough, non-overlapping sections covering ONLY the assigned text below, each with:
+  * "heading": Specific section/topic title from the text (no "[Page N]" or Table of Contents)
+  * "explanation": Detailed 3-to-5 sentence explanation of the theory, physical/logical intuition, and derivation strategy
+  * "bullets": Array of 4 to 8 complete, full-sentence bullet points containing every definition, unit, exact formula, condition (e.g. Q > 0), and worked example calculation from this section
   * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR\n  A[\"Input\"] --> B[\"Process\"] --> C[\"Result\"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, plain text labels in double quotes, NO HTML or raw SVG)
-- "revisionReminders": Array of 2 active recall questions from this part
+- "revisionReminders": Array of 1 to 2 active recall questions from this section
 
-DOCUMENT PART ${idx + 1} CONTENT:
-${wrapUntrusted(segText, "DOCUMENT")}`;
+ASSIGNED SECTION CONTENT:
+${wrapUntrusted(seg.text, "DOCUMENT")}`;
 
+    const segResp = await invokeLLM({
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: segPrompt }
+      ],
+      response_format: { type: "json_object" },
+      maxTokens: 2800
+    });
+    if (segResp?.model) modelUsed = segResp.model;
+    const parsedSeg = safeParseJSON<Record<string, any>>(text(segResp?.choices?.[0]?.message?.content), {});
+    return normalizeNotesContent(parsedSeg, { ...source, fullText: "" });
+  };
+
+  if (semanticSegments.length > 1) {
+    const rawMergedSections: Array<{ heading: string; explanation: string; bullets: string[]; diagram?: DiagramSpec }> = [];
+    const mergedReminders: string[] = [];
+    const partOverviews: string[] = [];
+
+    for (let idx = 0; idx < semanticSegments.length; idx++) {
       try {
-        const segResp = await invokeLLM({
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: segPrompt }
-          ],
-          response_format: { type: "json_object" },
-          maxTokens: 2200
-        });
-        if (segResp?.model) modelUsed = segResp.model;
-        const parsedSeg = safeParseJSON<Record<string, any>>(text(segResp?.choices?.[0]?.message?.content), {});
-        const normalizedSeg = normalizeNotesContent(parsedSeg, source);
-        if (idx === 0 && normalizedSeg.overview) {
-          combinedOverview = normalizedSeg.overview;
+        const normalizedSeg = await runSegment(semanticSegments[idx], idx, semanticSegments.length);
+        if (normalizedSeg.overview && !normalizedSeg.overview.startsWith("Academic study notes covering")) {
+          partOverviews.push(normalizedSeg.overview);
         }
-        for (const sec of normalizedSeg.sections) {
-          if (!mergedSections.some(existing => existing.heading.toLowerCase() === sec.heading.toLowerCase())) {
-            mergedSections.push(sec);
-          }
-        }
+        rawMergedSections.push(...normalizedSeg.sections);
         for (const rem of normalizedSeg.revisionReminders) {
           if (mergedReminders.length < 6 && !mergedReminders.includes(rem)) {
             mergedReminders.push(rem);
           }
         }
       } catch (segErr) {
-        console.warn(`Segment ${idx + 1}/${rawSegments.length} failed in generateStudyNotes:`, segErr);
+        console.warn(`Segment ${idx + 1}/${semanticSegments.length} failed in generateStudyNotes:`, segErr);
       }
     }
 
+    // Coverage check: if any major source section (e.g. Disk, Summary, Worked Examples) was missed, recover it!
+    const missingSegments = findMissingSegments(semanticSegments, rawMergedSections);
+    for (const missingSeg of missingSegments.slice(0, 2)) {
+      try {
+        const segIdx = semanticSegments.indexOf(missingSeg);
+        const recovered = await runSegment(missingSeg, segIdx >= 0 ? segIdx : 0, semanticSegments.length, true);
+        rawMergedSections.push(...recovered.sections);
+        if (recovered.overview && !recovered.overview.startsWith("Academic study notes covering")) {
+          partOverviews.push(recovered.overview);
+        }
+      } catch (recErr) {
+        console.warn(`Recovery pass for "${missingSeg.heading}" failed:`, recErr);
+      }
+    }
+
+    // Deduplicate overlapping sections, strip any residual filler, and cap diagrams to at most 2 high-value ones
+    let diagramCount = 0;
+    const mergedSections = deduplicateSections(rawMergedSections).map(sec => {
+      if (sec.diagram) {
+        if (diagramCount < 2) {
+          diagramCount++;
+          return sec;
+        }
+        const { diagram: _drop, ...rest } = sec;
+        return rest;
+      }
+      return sec;
+    });
+
     if (mergedSections.length > 0) {
+      // Whole-document overview synthesizing every covered major section (not just Part 1)
+      const coveredTitles = mergedSections.map(s => s.heading).join("; ");
+      const combinedOverview =
+        partOverviews.length > 1
+          ? `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}. ${partOverviews.slice(0, 3).join(" ")}`
+          : partOverviews[0] || `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}.`;
+
       content = {
-        overview: combinedOverview || `Exhaustive A-to-Z study notes for ${source.docName}, covering all ${rawSegments.length} parts of the document from start to finish.`,
+        overview: fixTruncatedSentence(combinedOverview),
         sections: mergedSections,
         revisionReminders: mergedReminders.length >= 2 ? mergedReminders : [
-          `Review all definitions, formulas, and derivations across ${source.docName}`,
-          `Re-work every solved problem from Part 1 through Part ${rawSegments.length} without looking at the solution`
+          `Review all definitions, formulas, and derivations across ${cleanTitle}`,
+          `Re-work every solved problem from start to finish without looking at the solution`
         ]
       };
     }

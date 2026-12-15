@@ -1289,7 +1289,7 @@ function sanitizeLatexAndNewlinesInJSON(input: string): string {
         continue;
       }
       // If followed by a common LaTeX command starting with t, n, r (e.g. \tau, \times, \text, \theta, \tilde, \tfrac, \nabla, \neq, \notin, \rho, \right, \rangle)
-      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to\b|nabla|neq|nu\b|not\b|notin|natural|nless|ngtr|nleq|ngeq|newline|neg\b|ni\b|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm\b)/.test(rest)) {
+      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to(?![a-zA-Z])|nabla|neq|nu(?![a-zA-Z])|not(?![a-zA-Z])|notin|natural|nless|ngtr|nleq|ngeq|newline|neg(?![a-zA-Z])|ni(?![a-zA-Z])|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm(?![a-zA-Z]))/.test(rest)) {
         out += "\\\\";
         i++;
         continue;
