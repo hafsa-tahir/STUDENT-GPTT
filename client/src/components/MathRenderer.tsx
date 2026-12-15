@@ -15,6 +15,18 @@ type MathToken = {
 };
 
 /**
+ * Repairs LaTeX commands that were corrupted by JSON escape parsing in older saved notes
+ * (e.g. \bigg -> \u0008igg, \frac -> \u000crac, \text -> \text with a literal tab).
+ */
+export function repairCorruptedLatex(formula: string): string {
+  return formula
+    .replace(/\u0008(?=[a-zA-Z])/g, "\\b")
+    .replace(/\u000c(?=[a-zA-Z])/g, "\\f")
+    .replace(/\t(?=(?:au|imes|ext|extbf|extit|extrm|heta|an|anh|ilde|riangle|op|frac|iny|o\b))/g, "\\t")
+    .replace(/\r(?=(?:ho|ight|ightarrow|angle|ceil|floor|brace|brack|m\b))/g, "\\r");
+}
+
+/**
  * Universal Academic Math & Markdown Renderer:
  * - Detects Display Math: $$...$$, \[...\], \begin{...}...\end{...}
  * - Detects Inline Math: $...$, \(...\)
@@ -40,21 +52,21 @@ export const MathRenderer: React.FC<MathRendererProps> = ({ content, className =
 
     if (isPureLatex) {
       try {
-        const html = katex.renderToString(trimmed, {
+        const html = katex.renderToString(repairCorruptedLatex(trimmed), {
           displayMode: !inline,
           throwOnError: false
         });
         if (inline) {
           return (
             <span
-              className="inline-block max-w-full overflow-x-auto px-1 align-baseline text-inherit"
+              className="inline px-0.5 align-baseline text-inherit"
               dangerouslySetInnerHTML={{ __html: html }}
             />
           );
         }
         return (
           <div
-            className="my-2 max-w-full overflow-x-auto rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3.5 py-2.5 text-center text-[#724060] shadow-xs"
+            className="my-2 max-w-full overflow-x-auto overflow-y-hidden rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3.5 py-2.5 text-center text-[#724060] shadow-xs"
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );
@@ -126,7 +138,7 @@ export const MathRenderer: React.FC<MathRendererProps> = ({ content, className =
 
       try {
         const isBlock = token.type === "block" && !inline;
-        const html = katex.renderToString(token.formula, {
+        const html = katex.renderToString(repairCorruptedLatex(token.formula), {
           displayMode: isBlock,
           throwOnError: false
         });
@@ -135,7 +147,7 @@ export const MathRenderer: React.FC<MathRendererProps> = ({ content, className =
           return (
             <div
               key={key}
-              className="my-2.5 max-w-full overflow-x-auto rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3.5 py-2 text-center text-[#724060] shadow-xs"
+              className="my-2.5 max-w-full overflow-x-auto overflow-y-hidden rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3.5 py-2 text-center text-[#724060] shadow-xs"
               dangerouslySetInnerHTML={{ __html: html }}
             />
           );
@@ -144,7 +156,7 @@ export const MathRenderer: React.FC<MathRendererProps> = ({ content, className =
         return (
           <span
             key={key}
-            className="inline-block max-w-full overflow-x-auto px-1 align-baseline text-inherit"
+            className="inline px-0.5 align-baseline text-inherit"
             dangerouslySetInnerHTML={{ __html: html }}
           />
         );

@@ -3,6 +3,7 @@ import { documentChunks, documents, revisionGuides, stickyNotes, studyNotes } fr
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
 import { wrapUntrusted } from "./security/promptSafety";
+import { normalizeDiagram, type DiagramSpec } from "../shared/safeDiagram";
 
 function database<T>(value: T | null): T {
   if (!value) throw new Error("The database connection is not available.");
@@ -315,7 +316,7 @@ function normalizeNotesContent(raw: unknown, source: ResolvedSource) {
         ? target.summary.trim()
         : defaultOverview;
 
-  let sections: Array<{ heading: string; explanation: string; bullets: string[] }> = [];
+  let sections: Array<{ heading: string; explanation: string; bullets: string[]; diagram?: DiagramSpec }> = [];
   const rawSections = Array.isArray(target.sections)
     ? target.sections
     : Array.isArray(target.topics)
@@ -344,8 +345,10 @@ function normalizeNotesContent(raw: unknown, source: ResolvedSource) {
           ? item.points.map((p: unknown) => String(p).trim()).filter(Boolean)
           : ["Fundamental concept detail."];
 
+      const diagram = normalizeDiagram(item.diagram);
+
       if (!isGenericSection(heading, bullets) && bullets.length > 0) {
-        sections.push({ heading, explanation, bullets });
+        sections.push({ heading, explanation, bullets, ...(diagram ? { diagram } : {}) });
       }
     }
   }
@@ -415,6 +418,7 @@ CRITICAL INSTRUCTIONS:
      - "heading": The specific academic heading or topic name from the text
      - "explanation": Comprehensive, lucid explanation of the principles and derivations
      - "bullets": Array of 3 to 8 detailed bullets with formulas, mechanisms, and key facts
+     - "diagram": (OPTIONAL — include whenever a visual diagram makes a problem, geometry, physical setup, circuit, graph, vector, or process clearer; otherwise set to null) An object {"title": "Short diagram caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} using ONLY clean static SVG shapes (<line>, <rect>, <circle>, <ellipse>, <polygon>, <path>, <text>, <defs><marker> for arrows), clear labels, generous spacing, and palette colors (#724060 plum, #A070A1 mauve, #2563EB blue, #059669 green, #D97706 amber, #1F2937 dark text) on a white background.
    - "revisionReminders": Array of 3 to 5 high-yield active recall questions or reminders to test mastery.`;
 
   const userPrompt = `Create complete, highly structured study notes titled '${cleanTitle}' covering the requested scope: '${source.scopeLabel}'.
@@ -439,7 +443,7 @@ ${wrapUntrusted(source.promptContext, "DOCUMENT")}`;
   }
 
   if (rawSegments.length > 1) {
-    const mergedSections: Array<{ heading: string; explanation: string; bullets: string[] }> = [];
+    const mergedSections: Array<{ heading: string; explanation: string; bullets: string[]; diagram?: DiagramSpec }> = [];
     const mergedReminders: string[] = [];
     let combinedOverview = "";
 
@@ -455,6 +459,7 @@ Return ONLY a valid JSON object with:
   * "heading": Specific section/topic title from the text
   * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
   * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
+  * "diagram": Optional {"title": "Caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} for problems, geometry, forces, fields, circuits, graphs, or processes (clean labeled static SVG shapes + arrow markers only; set to null if not helpful)
 - "revisionReminders": Array of 2 active recall questions from this part
 
 DOCUMENT PART ${idx + 1} CONTENT:
@@ -467,7 +472,7 @@ ${wrapUntrusted(segText, "DOCUMENT")}`;
             { role: "user", content: segPrompt }
           ],
           response_format: { type: "json_object" },
-          maxTokens: 1200
+          maxTokens: 2200
         });
         if (segResp?.model) modelUsed = segResp.model;
         const parsedSeg = safeParseJSON<Record<string, any>>(text(segResp?.choices?.[0]?.message?.content), {});
@@ -510,7 +515,7 @@ ${wrapUntrusted(segText, "DOCUMENT")}`;
           { role: "user", content: userPrompt }
         ],
         response_format: { type: "json_object" },
-        maxTokens: 1250
+        maxTokens: 2400
       });
 
       const parsedRaw = safeParseJSON<unknown>(text(response?.choices?.[0]?.message?.content), {});
@@ -594,6 +599,7 @@ Return ONLY a valid JSON object with:
    - "keyTakeaways": Array of 3 to 5 detailed bullet takeaways
    - "commonMistakes": Array of 1 to 2 common exam pitfalls from this section
    - "mnemonic": A memory cue or rule of thumb
+   - "diagram": Optional {"title": "Short caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} whenever a labeled visual diagram clarifies a problem setup, geometry, force/field vectors, circuit, graph, or mechanism (clean static SVG shapes + arrow markers only; set to null if not needed)
 6. "selfCheck": Array of 4 rapid self-verification questions from the document.`
       },
       {
@@ -602,7 +608,7 @@ Return ONLY a valid JSON object with:
       }
     ],
     response_format: { type: "json_object" },
-    maxTokens: 1250
+    maxTokens: 2400
   });
 
   const rawParsed = safeParseJSON<Record<string, any>>(text(response?.choices?.[0]?.message?.content), {});
@@ -674,6 +680,8 @@ Return ONLY a valid JSON object with:
       };
     });
 
+    const diagram = normalizeDiagram(b.diagram);
+
     return {
       title,
       focus,
@@ -682,6 +690,7 @@ Return ONLY a valid JSON object with:
       keyTakeaways,
       commonMistakes,
       mnemonic,
+      ...(diagram ? { diagram } : {}),
       ...(questions.length > 0 ? { questions } : {})
     };
   });

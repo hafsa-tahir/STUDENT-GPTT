@@ -1280,9 +1280,16 @@ function sanitizeLatexAndNewlinesInJSON(input: string): string {
     }
     if (ch === "\\") {
       const next = input[i + 1] || "";
-      const rest = input.slice(i + 1, i + 12);
-      // If followed by a common LaTeX command starting with f, t, b, n, r (e.g. \frac, \tau, \times, \text, \theta, \beta, \bar, \begin, \nabla, \neq, \nu, \rho, \right)
-      if (/^(frac|forall|tau|times|text|theta|tan|to\b|beta|bar|begin|bf\b|bm\b|nabla|neq|nu\b|not\b|rho|right|rightarrow|Rightarrow)/.test(rest)) {
+      const rest = input.slice(i + 1, i + 16);
+      // In LLM JSON strings, \b (backspace) and \f (form feed) followed by letters are ALWAYS LaTeX commands
+      // (e.g. \bigg, \big, \boxed, \binom, \beta, \bar, \begin, \frac, \forall, \flat), never control characters.
+      if ((next === "b" || next === "f") && /^[a-zA-Z]{2,}/.test(rest)) {
+        out += "\\\\";
+        i++;
+        continue;
+      }
+      // If followed by a common LaTeX command starting with t, n, r (e.g. \tau, \times, \text, \theta, \tilde, \tfrac, \nabla, \neq, \notin, \rho, \right, \rangle)
+      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to\b|nabla|neq|nu\b|not\b|notin|natural|nless|ngtr|nleq|ngeq|newline|neg\b|ni\b|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm\b)/.test(rest)) {
         out += "\\\\";
         i++;
         continue;

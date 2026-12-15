@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import { researchBriefs, researchExports, researchSources, topics } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
+import { filterGenuineQuote } from "../shared/quoteFilter";
 import { assertOwnedSubject, getDb } from "./db";
 import { searchCommunityPerspectives } from "./serpapiService";
 import { storageGetSignedUrl, storagePut } from "./storage";
@@ -21,7 +22,7 @@ type ExportInput = { title: string; researchQuestion: string; overview: string |
 
 export function createResearchMarkdown(input: ExportInput) {
   const board = (input.boardContent && typeof input.boardContent === "object" ? input.boardContent : {}) as Record<string, unknown>;
-  const quote = (board.quote && typeof board.quote === "object" ? board.quote : null) as { text?: string; author?: string; context?: string } | null;
+  const quote = filterGenuineQuote(board.quote);
   const section = (heading: string, values: string[]) => values.length ? ["", `## ${heading}`, ...values.map(value => `- ${value}`)] : [];
   
   const objectivesRaw = Array.isArray(board.objectives) ? board.objectives : [];
@@ -223,7 +224,7 @@ Write an accurate, student-ready research synthesis for "${title}". Return ONLY 
   ]
 }
 
-QUOTE RULE: Only include a quote if you are certain it is genuine and correctly attributed. If you are not certain, set "quote" to null.`;
+QUOTE RULE: Only include a quote if you are 100% certain it is a real, verbatim quote by a named real person. If no real quote exists, you MUST set "quote": null — NEVER write "No established quote found" or use "Unknown" as author.`;
 }
 
 type SynthesisResponse = {
@@ -432,15 +433,8 @@ Return ONLY a valid JSON object with these exact keys:
       throw new Error(`Couldn't generate this section, please try again (${lastError}).`);
     }
 
-    // Clean quote: only keep if certain and valid
-    let cleanQuote: { text: string; author: string; context: string } | null = null;
-    if (parsed.quote && typeof parsed.quote === "object" && parsed.quote.text && !parsed.quote.text.includes("<")) {
-      cleanQuote = {
-        text: parsed.quote.text.trim(),
-        author: (parsed.quote.author || "").replace(/<[^>]+>/g, "").trim() || "Authority",
-        context: (parsed.quote.context || "").replace(/<[^>]+>/g, "").trim()
-      };
-    }
+    // Clean quote: only keep if genuine and attributed (never keep "No established quote found" / "Unknown")
+    const cleanQuote = filterGenuineQuote(parsed.quote);
 
     // Clean limitations: 1-3 items to double-check
     const cleanLimitations = Array.isArray(parsed.limitations)

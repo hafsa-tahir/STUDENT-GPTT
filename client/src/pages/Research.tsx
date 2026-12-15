@@ -18,6 +18,7 @@ import {
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { MathRenderer } from "@/components/MathRenderer";
+import { filterGenuineQuote } from "@shared/quoteFilter";
 import { VoiceReader } from "@/components/VoiceReader";
 import { generateResearchLecture } from "@/lib/lectureGenerator";
 
@@ -112,7 +113,7 @@ function getResolvedPaperData(title: string, briefOverview?: string | null, boar
     pastSummary: boardData?.pastSummary || "",
     presentAndContributors: boardData?.presentAndContributors || "",
     futureOutlook: boardData?.futureOutlook || "",
-    quote: (boardData?.quote && boardData.quote.text) ? boardData.quote : null,
+    quote: filterGenuineQuote(boardData?.quote),
     limitations: Array.isArray(boardData?.limitations) ? boardData.limitations.filter(Boolean) : []
   };
 }

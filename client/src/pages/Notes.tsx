@@ -34,12 +34,14 @@ import {
 import { FormEvent, useEffect, useState, useMemo } from "react";
 import { useLocation, useSearch } from "wouter";
 import { MathRenderer } from "@/components/MathRenderer";
+import { SafeDiagram } from "@/components/SafeDiagram";
 import { VoiceReader } from "@/components/VoiceReader";
 import { generateNotesLecture, generateRevisionLecture } from "@/lib/lectureGenerator";
+import type { DiagramSpec } from "@shared/safeDiagram";
 
 type NoteContent = {
   overview?: string;
-  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[] }>;
+  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[]; diagram?: DiagramSpec | null }>;
   revisionReminders?: string[];
 };
 
@@ -64,6 +66,7 @@ type RevisionBlock = {
   keyTakeaways?: string[];
   commonMistakes?: string[];
   mnemonic?: string;
+  diagram?: DiagramSpec | null;
   questions?: Array<string | { question: string; answer?: string; examTrap?: string }>;
 };
 
@@ -956,6 +959,8 @@ export default function Notes() {
                               className="mt-2 text-[13.5px] leading-6 text-[#724060]/90"
                             />
 
+                            {section.diagram && <SafeDiagram diagram={section.diagram} />}
+
                             <div className="mt-4 border-t border-[#F8E7E7] pt-3">
                               <ul className="space-y-2.5">
                                 {section.bullets?.map((bullet, bulletIndex) => (
@@ -1286,6 +1291,9 @@ export default function Notes() {
                             </div>
                           </div>
                         )}
+
+                        {/* Visual Diagram for problem/concept clarity */}
+                        {block.diagram && <SafeDiagram diagram={block.diagram} />}
 
                         {/* 3. Key Takeaways */}
                         {block.keyTakeaways && block.keyTakeaways.length > 0 && (

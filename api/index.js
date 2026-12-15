@@ -3411,8 +3411,13 @@ function sanitizeLatexAndNewlinesInJSON(input) {
     }
     if (ch === "\\") {
       const next = input[i + 1] || "";
-      const rest = input.slice(i + 1, i + 12);
-      if (/^(frac|forall|tau|times|text|theta|tan|to\b|beta|bar|begin|bf\b|bm\b|nabla|neq|nu\b|not\b|rho|right|rightarrow|Rightarrow)/.test(rest)) {
+      const rest = input.slice(i + 1, i + 16);
+      if ((next === "b" || next === "f") && /^[a-zA-Z]{2,}/.test(rest)) {
+        out += "\\\\";
+        i++;
+        continue;
+      }
+      if (/^(tau|times|text|textbf|textit|textrm|texttt|theta|tan|tanh|tilde|triangle|top|tfrac|tiny|to\b|nabla|neq|nu\b|not\b|notin|natural|nless|ngtr|nleq|ngeq|newline|neg\b|ni\b|norm|rho|right|rightarrow|Rightarrow|rangle|rceil|rfloor|rbrace|rbrack|rm\b)/.test(rest)) {
         out += "\\\\";
         i++;
         continue;
@@ -4413,6 +4418,26 @@ async function listFlashcardReviewHistory(userId) {
 // server/researchService.ts
 init_schema();
 import { and as and5, desc as desc4, eq as eq5 } from "drizzle-orm";
+
+// shared/quoteFilter.ts
+var PLACEHOLDER_QUOTE_RE = /\b(no\s+(?:established|verified|known|documented|authentic|famous|recognized|relevant|real|direct|specific|suitable|attributed|academic|authoritative|formal)\s+quote|no\s+quote\s+(?:found|available|exists|known)|quote\s+(?:not\s+found|unavailable|none|n\/a)|cannot\s+(?:provide|find|verify)\s+(?:a\s+)?quote|not\s+applicable|n\/a|none\s+available)\b/i;
+var INVALID_AUTHOR_RE = /^(?:unknown|none|n\/a|na|null|anonymous|authority|scholarly authority|unavailable|not applicable|no author|various|unspecified|-|—)$/i;
+function filterGenuineQuote(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw;
+  const text4 = typeof obj.text === "string" ? obj.text.replace(/^["“”'‘’]+|["“”'‘’]+$/g, "").trim() : "";
+  if (text4.length < 12 || text4.includes("<") || PLACEHOLDER_QUOTE_RE.test(text4)) {
+    return null;
+  }
+  const author = typeof obj.author === "string" ? obj.author.replace(/<[^>]+>/g, "").replace(/^[-—\s]+/, "").trim() : "";
+  if (!author || author.length < 2 || INVALID_AUTHOR_RE.test(author)) {
+    return null;
+  }
+  const context = typeof obj.context === "string" ? obj.context.replace(/<[^>]+>/g, "").trim() : "";
+  return { text: text4, author, context };
+}
+
+// server/researchService.ts
 init_db();
 
 // server/serpapiService.ts
@@ -4876,7 +4901,7 @@ function exportFileName(title) {
 }
 function createResearchMarkdown(input) {
   const board = input.boardContent && typeof input.boardContent === "object" ? input.boardContent : {};
-  const quote = board.quote && typeof board.quote === "object" ? board.quote : null;
+  const quote = filterGenuineQuote(board.quote);
   const section = (heading, values) => values.length ? ["", `## ${heading}`, ...values.map((value) => `- ${value}`)] : [];
   const objectivesRaw = Array.isArray(board.objectives) ? board.objectives : [];
   const formattedObjectives = objectivesRaw.map((obj, i) => {
@@ -5088,7 +5113,7 @@ Write an accurate, student-ready research synthesis for "${title}". Return ONLY 
   ]
 }
 
-QUOTE RULE: Only include a quote if you are certain it is genuine and correctly attributed. If you are not certain, set "quote" to null.`;
+QUOTE RULE: Only include a quote if you are 100% certain it is a real, verbatim quote by a named real person. If no real quote exists, you MUST set "quote": null \u2014 NEVER write "No established quote found" or use "Unknown" as author.`;
 }
 function isTemplatePlaceholder(val) {
   const t2 = val.trim();
@@ -5254,14 +5279,7 @@ Return ONLY a valid JSON object with these exact keys:
     if (!parsed) {
       throw new Error(`Couldn't generate this section, please try again (${lastError}).`);
     }
-    let cleanQuote = null;
-    if (parsed.quote && typeof parsed.quote === "object" && parsed.quote.text && !parsed.quote.text.includes("<")) {
-      cleanQuote = {
-        text: parsed.quote.text.trim(),
-        author: (parsed.quote.author || "").replace(/<[^>]+>/g, "").trim() || "Authority",
-        context: (parsed.quote.context || "").replace(/<[^>]+>/g, "").trim()
-      };
-    }
+    const cleanQuote = filterGenuineQuote(parsed.quote);
     const cleanLimitations = Array.isArray(parsed.limitations) ? parsed.limitations.filter((l) => typeof l === "string" && Boolean(l.trim()) && !l.includes("<")) : [];
     const parsedBoard = parsed.boardContent && typeof parsed.boardContent === "object" ? parsed.boardContent : {};
     const boardContent = {
@@ -5407,6 +5425,42 @@ ${cleanText.slice(0, 7e3)}
 init_schema();
 import { and as and6, asc as asc4, desc as desc5, eq as eq6, like } from "drizzle-orm";
 init_db();
+
+// shared/safeDiagram.ts
+var MAX_SVG_CHARS = 14e3;
+var FORBIDDEN_SVG_RE = /<\s*(?:script|foreignobject|iframe|object|embed|image|use|style|link|meta|animate|set|handler|audio|video)\b|on[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:|xlink:href|expression\s*\(|@import/i;
+var HAS_SHAPE_RE = /<\s*(?:line|rect|circle|ellipse|polygon|polyline|path)\b/i;
+function sanitizeDiagramSvg(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed2 = raw.trim();
+  if (!trimmed2 || trimmed2.length > MAX_SVG_CHARS) return null;
+  const start = trimmed2.search(/<svg\b/i);
+  const end = trimmed2.toLowerCase().lastIndexOf("</svg>");
+  if (start === -1 || end === -1 || end <= start) return null;
+  const svg = trimmed2.slice(start, end + 6).trim();
+  if (svg.length > MAX_SVG_CHARS) return null;
+  if (FORBIDDEN_SVG_RE.test(svg)) return null;
+  if (!HAS_SHAPE_RE.test(svg)) return null;
+  return svg;
+}
+function normalizeDiagram(raw) {
+  if (!raw) return void 0;
+  if (typeof raw === "string") {
+    const svg = sanitizeDiagramSvg(raw);
+    return svg ? { svg } : void 0;
+  }
+  if (typeof raw === "object") {
+    const obj = raw;
+    const svg = sanitizeDiagramSvg(obj.svg);
+    if (!svg) return void 0;
+    const rawTitle = typeof obj.title === "string" ? obj.title : typeof obj.caption === "string" ? obj.caption : "";
+    const title = rawTitle.replace(/<[^>]+>/g, "").trim().slice(0, 140);
+    return title ? { title, svg } : { svg };
+  }
+  return void 0;
+}
+
+// server/notesService.ts
 function database2(value) {
   if (!value) throw new Error("The database connection is not available.");
   return value;
@@ -5587,8 +5641,9 @@ function normalizeNotesContent(raw, source) {
       const heading = typeof item.heading === "string" && item.heading.trim() ? item.heading.trim() : typeof item.title === "string" && item.title.trim() ? item.title.trim() : "Key Concept";
       const explanation = typeof item.explanation === "string" && item.explanation.trim() ? item.explanation.trim() : typeof item.description === "string" && item.description.trim() ? item.description.trim() : "Detailed academic explanation.";
       const bullets = Array.isArray(item.bullets) ? item.bullets.map((b) => String(b).trim()).filter(Boolean) : Array.isArray(item.points) ? item.points.map((p) => String(p).trim()).filter(Boolean) : ["Fundamental concept detail."];
+      const diagram = normalizeDiagram(item.diagram);
       if (!isGenericSection(heading, bullets) && bullets.length > 0) {
-        sections.push({ heading, explanation, bullets });
+        sections.push({ heading, explanation, bullets, ...diagram ? { diagram } : {} });
       }
     }
   }
@@ -5643,6 +5698,7 @@ CRITICAL INSTRUCTIONS:
      - "heading": The specific academic heading or topic name from the text
      - "explanation": Comprehensive, lucid explanation of the principles and derivations
      - "bullets": Array of 3 to 8 detailed bullets with formulas, mechanisms, and key facts
+     - "diagram": (OPTIONAL \u2014 include whenever a visual diagram makes a problem, geometry, physical setup, circuit, graph, vector, or process clearer; otherwise set to null) An object {"title": "Short diagram caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} using ONLY clean static SVG shapes (<line>, <rect>, <circle>, <ellipse>, <polygon>, <path>, <text>, <defs><marker> for arrows), clear labels, generous spacing, and palette colors (#724060 plum, #A070A1 mauve, #2563EB blue, #059669 green, #D97706 amber, #1F2937 dark text) on a white background.
    - "revisionReminders": Array of 3 to 5 high-yield active recall questions or reminders to test mastery.`;
   const userPrompt = `Create complete, highly structured study notes titled '${cleanTitle}' covering the requested scope: '${source.scopeLabel}'.
 
@@ -5678,6 +5734,7 @@ Return ONLY a valid JSON object with:
   * "heading": Specific section/topic title from the text
   * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
   * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
+  * "diagram": Optional {"title": "Caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} for problems, geometry, forces, fields, circuits, graphs, or processes (clean labeled static SVG shapes + arrow markers only; set to null if not helpful)
 - "revisionReminders": Array of 2 active recall questions from this part
 
 DOCUMENT PART ${idx + 1} CONTENT:
@@ -5689,7 +5746,7 @@ ${wrapUntrusted(segText, "DOCUMENT")}`;
             { role: "user", content: segPrompt }
           ],
           response_format: { type: "json_object" },
-          maxTokens: 1200
+          maxTokens: 2200
         });
         if (segResp?.model) modelUsed = segResp.model;
         const parsedSeg = safeParseJSON(text3(segResp?.choices?.[0]?.message?.content), {});
@@ -5730,7 +5787,7 @@ ${wrapUntrusted(segText, "DOCUMENT")}`;
           { role: "user", content: userPrompt }
         ],
         response_format: { type: "json_object" },
-        maxTokens: 1250
+        maxTokens: 2400
       });
       const parsedRaw = safeParseJSON(text3(response?.choices?.[0]?.message?.content), {});
       content2 = normalizeNotesContent(parsedRaw, source);
@@ -5800,6 +5857,7 @@ Return ONLY a valid JSON object with:
    - "keyTakeaways": Array of 3 to 5 detailed bullet takeaways
    - "commonMistakes": Array of 1 to 2 common exam pitfalls from this section
    - "mnemonic": A memory cue or rule of thumb
+   - "diagram": Optional {"title": "Short caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} whenever a labeled visual diagram clarifies a problem setup, geometry, force/field vectors, circuit, graph, or mechanism (clean static SVG shapes + arrow markers only; set to null if not needed)
 6. "selfCheck": Array of 4 rapid self-verification questions from the document.`
       },
       {
@@ -5810,7 +5868,7 @@ ${wrapUntrusted(revContext, "DOCUMENT")}`
       }
     ],
     response_format: { type: "json_object" },
-    maxTokens: 1250
+    maxTokens: 2400
   });
   const rawParsed = safeParseJSON(text3(response?.choices?.[0]?.message?.content), {});
   const topicName = source.docName || cleanTitle;
@@ -5853,6 +5911,7 @@ ${wrapUntrusted(revContext, "DOCUMENT")}`
         examTrap: typeof q?.examTrap === "string" ? q.examTrap : ""
       };
     });
+    const diagram = normalizeDiagram(b.diagram);
     return {
       title,
       focus,
@@ -5861,6 +5920,7 @@ ${wrapUntrusted(revContext, "DOCUMENT")}`
       keyTakeaways,
       commonMistakes,
       mnemonic,
+      ...diagram ? { diagram } : {},
       ...questions.length > 0 ? { questions } : {}
     };
   });
