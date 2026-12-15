@@ -1,5 +1,5 @@
-import React, { useMemo } from "react";
-import { sanitizeDiagramSvg, type DiagramSpec } from "@shared/safeDiagram";
+import React, { useEffect, useId, useMemo, useState } from "react";
+import { sanitizeMermaidDiagram, type DiagramSpec } from "@shared/safeDiagram";
 
 const ALLOWED_TAGS = new Set([
   "svg",
@@ -15,6 +15,7 @@ const ALLOWED_TAGS = new Set([
   "path",
   "text",
   "tspan",
+  "style",
 ]);
 
 const ATTR_TO_REACT: Record<string, string> = {
@@ -48,10 +49,12 @@ const ATTR_TO_REACT: Record<string, string> = {
   transform: "transform",
   "text-anchor": "textAnchor",
   "dominant-baseline": "dominantBaseline",
+  "alignment-baseline": "alignmentBaseline",
   "font-size": "fontSize",
   "font-weight": "fontWeight",
   "font-family": "fontFamily",
   "font-style": "fontStyle",
+  class: "className",
   id: "id",
   refx: "refX",
   refy: "refY",
@@ -65,69 +68,53 @@ const ATTR_TO_REACT: Record<string, string> = {
   preserveaspectratio: "preserveAspectRatio",
 };
 
-const SAFE_URL_REF = /^url\(#([a-zA-Z0-9_-]+)\)$/;
-const SAFE_TRANSFORM = /^(?:\s*(?:translate|rotate|scale|skewX|skewY|matrix)\(\s*[-+0-9.,\s]+\s*\))+$/;
-const SAFE_VIEWBOX = /^\s*[-+]?\d*\.?\d+(?:[\s,]+[-+]?\d*\.?\d+){3}\s*$/;
-const SAFE_COLOR = /^(?:none|transparent|currentColor|#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\([\d.,%\s]+\)|[a-zA-Z]{3,20})$/;
-
-function sanitizeAttr(name: string, value: string, idPrefix: string): string | null {
+function sanitizeAttrValue(name: string, value: string): string | null {
   const v = value.trim();
-  if (!v || v.length > 2000) return null;
-  if (/javascript:|data:|expression\(/i.test(v)) return null;
-
-  if (name === "id") {
-    return /^[a-zA-Z0-9_-]{1,48}$/.test(v) ? `${idPrefix}${v}` : null;
-  }
+  if (!v || v.length > 4000) return null;
+  if (/javascript:|vbscript:|data:|expression\(/i.test(v)) return null;
   if (name === "marker-end" || name === "marker-start" || name === "marker-mid") {
-    const m = SAFE_URL_REF.exec(v);
-    return m ? `url(#${idPrefix}${m[1]})` : null;
-  }
-  if (name === "transform") {
-    return SAFE_TRANSFORM.test(v) ? v : null;
-  }
-  if (name === "viewbox") {
-    return SAFE_VIEWBOX.test(v) ? v : null;
-  }
-  if (name === "fill" || name === "stroke") {
-    if (SAFE_COLOR.test(v)) return v;
-    const m = SAFE_URL_REF.exec(v);
-    return m ? `url(#${idPrefix}${m[1]})` : null;
+    return /^url\(#[^)]+\)$/.test(v) ? v : null;
   }
   return v;
 }
 
-function buildReactNode(node: Node, key: string, idPrefix: string, depth: number): React.ReactNode {
-  if (depth > 16) return null;
-  if (node.nodeType === Node.TEXT_NODE) {
-    return node.textContent;
-  }
+function svgDomToReact(node: Node, key: string, depth: number): React.ReactNode {
+  if (depth > 24) return null;
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent;
   if (node.nodeType !== Node.ELEMENT_NODE) return null;
 
   const el = node as Element;
   const tag = el.tagName.toLowerCase();
   if (!ALLOWED_TAGS.has(tag)) return null;
 
+  // For <style>, only allow plain CSS without external URLs or @import
+  if (tag === "style") {
+    const css = el.textContent ?? "";
+    if (/url\s*\(|@import|expression\s*\(|javascript:/i.test(css)) return null;
+    return React.createElement("style", { key }, css);
+  }
+
   const props: Record<string, unknown> = { key };
   for (const attr of Array.from(el.attributes)) {
     const lower = attr.name.toLowerCase();
+    if (lower.startsWith("on")) continue;
     const reactName = ATTR_TO_REACT[lower];
     if (!reactName) continue;
-    const safeVal = sanitizeAttr(lower, attr.value, idPrefix);
+    const safeVal = sanitizeAttrValue(lower, attr.value);
     if (safeVal !== null) props[reactName] = safeVal;
   }
 
   if (tag === "svg") {
-    if (!props.viewBox) props.viewBox = "0 0 480 220";
     delete props.width;
     delete props.height;
-    props.className = "mx-auto block h-auto max-h-[320px] w-full max-w-[540px]";
+    props.className = "mx-auto block h-auto max-h-[380px] w-full max-w-[680px]";
     props.role = "img";
   }
 
   const children: React.ReactNode[] = [];
-  let childIdx = 0;
+  let idx = 0;
   for (const child of Array.from(el.childNodes)) {
-    const rendered = buildReactNode(child, `${key}-${childIdx++}`, idPrefix, depth + 1);
+    const rendered = svgDomToReact(child, `${key}-${idx++}`, depth + 1);
     if (rendered !== null && rendered !== undefined && rendered !== "") {
       children.push(rendered);
     }
@@ -136,44 +123,92 @@ function buildReactNode(node: Node, key: string, idPrefix: string, depth: number
   return React.createElement(tag, props, children.length > 0 ? children : undefined);
 }
 
+let mermaidInitialized = false;
+
 interface SafeDiagramProps {
   diagram?: DiagramSpec | null;
   className?: string;
 }
 
 /**
- * Renders an AI-generated geometric SVG diagram as pure React SVG elements (zero dangerouslySetInnerHTML).
- * Silently omits itself if the SVG is missing, malformed, or fails strict allowlist validation.
+ * Renders an AI-generated Mermaid diagram using Mermaid's automatic layout engine (strict security,
+ * pure SVG labels, no foreignObject, no dangerouslySetInnerHTML). Silently hides itself if syntax is invalid.
  */
 export const SafeDiagram: React.FC<SafeDiagramProps> = ({ diagram, className = "" }) => {
-  const idPrefix = useMemo(() => `dg-${Math.random().toString(36).slice(2, 8)}-`, []);
+  const reactId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const cleanCode = useMemo(() => sanitizeMermaidDiagram(diagram?.mermaid), [diagram?.mermaid]);
+  const [svgElement, setSvgElement] = useState<React.ReactNode>(null);
 
-  const svgElement = useMemo(() => {
-    if (!diagram?.svg) return null;
-    const clean = sanitizeDiagramSvg(diagram.svg);
-    if (!clean || typeof DOMParser === "undefined") return null;
-
-    try {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(clean, "image/svg+xml");
-      if (doc.querySelector("parsererror")) return null;
-      const root = doc.documentElement;
-      if (!root || root.tagName.toLowerCase() !== "svg") return null;
-      return buildReactNode(root, "svg-root", idPrefix, 0);
-    } catch {
-      return null;
+  useEffect(() => {
+    let cancelled = false;
+    if (!cleanCode) {
+      setSvgElement(null);
+      return;
     }
-  }, [diagram?.svg, idPrefix]);
 
-  if (!svgElement) return null;
+    (async () => {
+      try {
+        const mod = await import("mermaid");
+        const mermaid = mod.default;
+        if (!mermaidInitialized) {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            htmlLabels: false,
+            flowchart: { htmlLabels: false, curve: "basis", padding: 14, nodeSpacing: 40, rankSpacing: 44 },
+            theme: "base",
+            themeVariables: {
+              primaryColor: "#FDF3F3",
+              primaryBorderColor: "#724060",
+              primaryTextColor: "#724060",
+              secondaryColor: "#F8E7E7",
+              secondaryBorderColor: "#A070A1",
+              secondaryTextColor: "#724060",
+              tertiaryColor: "#FFFFFF",
+              lineColor: "#A070A1",
+              textColor: "#724060",
+              fontFamily: "Inter, system-ui, -apple-system, sans-serif",
+              fontSize: "13px",
+            },
+          });
+          mermaidInitialized = true;
+        }
+
+        const { svg } = await mermaid.render(`mmd-${reactId}-${Date.now().toString(36)}`, cleanCode);
+        if (cancelled) return;
+
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(svg, "image/svg+xml");
+        if (doc.querySelector("parsererror")) {
+          setSvgElement(null);
+          return;
+        }
+        const root = doc.documentElement;
+        if (!root || root.tagName.toLowerCase() !== "svg") {
+          setSvgElement(null);
+          return;
+        }
+        setSvgElement(svgDomToReact(root, "mmd-svg", 0));
+      } catch {
+        // Invalid Mermaid syntax from LLM: hide silently rather than showing a broken box
+        if (!cancelled) setSvgElement(null);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cleanCode, reactId]);
+
+  if (!cleanCode || !svgElement) return null;
 
   return (
     <figure
       className={`my-4 overflow-hidden rounded-2xl border border-[#A070A1]/25 bg-white shadow-xs ${className}`}
     >
-      <div className="flex items-center justify-between border-b border-[#F8E7E7] bg-[#FDF3F3]/80 px-4 py-2">
-        <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#A070A1]">
-          Visual Diagram
+      <div className="flex items-center justify-between gap-3 border-b border-[#F8E7E7] bg-[#FDF3F3]/80 px-4 py-2">
+        <span className="shrink-0 text-[10.5px] font-bold uppercase tracking-wider text-[#A070A1]">
+          Concept Diagram
         </span>
         {diagram?.title && (
           <figcaption className="truncate text-[12px] font-semibold text-[#724060]">
@@ -181,8 +216,7 @@ export const SafeDiagram: React.FC<SafeDiagramProps> = ({ diagram, className = "
           </figcaption>
         )}
       </div>
-      <div className="bg-white p-4">{svgElement}</div>
+      <div className="overflow-x-auto bg-white p-4">{svgElement}</div>
     </figure>
   );
 };
-

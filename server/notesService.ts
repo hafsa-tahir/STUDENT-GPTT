@@ -418,7 +418,7 @@ CRITICAL INSTRUCTIONS:
      - "heading": The specific academic heading or topic name from the text
      - "explanation": Comprehensive, lucid explanation of the principles and derivations
      - "bullets": Array of 3 to 8 detailed bullets with formulas, mechanisms, and key facts
-     - "diagram": (OPTIONAL — include whenever a visual diagram makes a problem, geometry, physical setup, circuit, graph, vector, or process clearer; otherwise set to null) An object {"title": "Short diagram caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} using ONLY clean static SVG shapes (<line>, <rect>, <circle>, <ellipse>, <polygon>, <path>, <text>, <defs><marker> for arrows), clear labels, generous spacing, and palette colors (#724060 plum, #A070A1 mauve, #2563EB blue, #059669 green, #D97706 amber, #1F2937 dark text) on a white background.
+     - "diagram": (OPTIONAL — include ONLY for the 1 or 2 most important sections where a structured step-by-step derivation flow, problem-solving decision tree, comparison map, or process diagram genuinely helps understanding; set to null for all other sections) An object {"title": "Short diagram caption", "mermaid": "flowchart LR\n  A[\"Step 1: Setup\"] --> B[\"Step 2: Choose dq\"] --> C[\"Step 3: Integrate\"]"} using valid Mermaid syntax (flowchart TD/LR, stateDiagram-v2, sequenceDiagram, or mindmap). Rules: quote every node label in double quotes if it has punctuation/parentheses, use plain text inside labels (NO LaTeX backslashes or HTML tags inside Mermaid), 4 to 8 meaningful nodes max.
    - "revisionReminders": Array of 3 to 5 high-yield active recall questions or reminders to test mastery.`;
 
   const userPrompt = `Create complete, highly structured study notes titled '${cleanTitle}' covering the requested scope: '${source.scopeLabel}'.
@@ -459,7 +459,7 @@ Return ONLY a valid JSON object with:
   * "heading": Specific section/topic title from the text
   * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
   * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
-  * "diagram": Optional {"title": "Caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} for problems, geometry, forces, fields, circuits, graphs, or processes (clean labeled static SVG shapes + arrow markers only; set to null if not helpful)
+  * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR\n  A[\"Input\"] --> B[\"Process\"] --> C[\"Result\"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, plain text labels in double quotes, NO HTML or raw SVG)
 - "revisionReminders": Array of 2 active recall questions from this part
 
 DOCUMENT PART ${idx + 1} CONTENT:
@@ -599,7 +599,7 @@ Return ONLY a valid JSON object with:
    - "keyTakeaways": Array of 3 to 5 detailed bullet takeaways
    - "commonMistakes": Array of 1 to 2 common exam pitfalls from this section
    - "mnemonic": A memory cue or rule of thumb
-   - "diagram": Optional {"title": "Short caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} whenever a labeled visual diagram clarifies a problem setup, geometry, force/field vectors, circuit, graph, or mechanism (clean static SVG shapes + arrow markers only; set to null if not needed)
+   - "diagram": Optional (include on only the 1 or 2 blocks where a structured derivation flow, problem-solving decision tree, or comparison map genuinely clarifies the concept; set to null for other blocks): {"title": "Short caption", "mermaid": "flowchart LR\n  A[\"Given\"] --> B[\"Method\"] --> C[\"Formula\"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 quoted plain-text nodes, NO HTML or raw SVG)
 6. "selfCheck": Array of 4 rapid self-verification questions from the document.`
       },
       {

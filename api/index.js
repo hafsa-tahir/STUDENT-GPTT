@@ -5427,37 +5427,32 @@ import { and as and6, asc as asc4, desc as desc5, eq as eq6, like } from "drizzl
 init_db();
 
 // shared/safeDiagram.ts
-var MAX_SVG_CHARS = 14e3;
-var FORBIDDEN_SVG_RE = /<\s*(?:script|foreignobject|iframe|object|embed|image|use|style|link|meta|animate|set|handler|audio|video)\b|on[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:|xlink:href|expression\s*\(|@import/i;
-var HAS_SHAPE_RE = /<\s*(?:line|rect|circle|ellipse|polygon|polyline|path)\b/i;
-function sanitizeDiagramSvg(raw) {
+var MAX_MERMAID_CHARS = 2500;
+var ALLOWED_HEADER_RE = /^(?:flowchart\s+(?:TD|TB|LR|RL|BT)|graph\s+(?:TD|TB|LR|RL|BT)|sequenceDiagram|stateDiagram(?:-v2)?|mindmap|timeline|classDiagram|erDiagram)\b/;
+var FORBIDDEN_MERMAID_RE = /<\s*script|javascript\s*:|vbscript\s*:|data\s*:|on[a-z]+\s*=|^\s*click\b|^\s*%%\{.*init/im;
+function sanitizeMermaidDiagram(raw) {
   if (typeof raw !== "string") return null;
-  const trimmed2 = raw.trim();
-  if (!trimmed2 || trimmed2.length > MAX_SVG_CHARS) return null;
-  const start = trimmed2.search(/<svg\b/i);
-  const end = trimmed2.toLowerCase().lastIndexOf("</svg>");
-  if (start === -1 || end === -1 || end <= start) return null;
-  const svg = trimmed2.slice(start, end + 6).trim();
-  if (svg.length > MAX_SVG_CHARS) return null;
-  if (FORBIDDEN_SVG_RE.test(svg)) return null;
-  if (!HAS_SHAPE_RE.test(svg)) return null;
-  return svg;
+  let code = raw.trim();
+  if (!code) return null;
+  if (code.startsWith("```")) {
+    code = code.replace(/^```(?:mermaid)?\s*/i, "").replace(/\s*```$/, "").trim();
+  }
+  if (!code || code.length > MAX_MERMAID_CHARS) return null;
+  if (!ALLOWED_HEADER_RE.test(code)) return null;
+  if (FORBIDDEN_MERMAID_RE.test(code)) return null;
+  if (/<\/?[a-z][^>]*>/i.test(code)) return null;
+  const lines = code.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("%%"));
+  if (lines.length < 3) return null;
+  return code;
 }
 function normalizeDiagram(raw) {
-  if (!raw) return void 0;
-  if (typeof raw === "string") {
-    const svg = sanitizeDiagramSvg(raw);
-    return svg ? { svg } : void 0;
-  }
-  if (typeof raw === "object") {
-    const obj = raw;
-    const svg = sanitizeDiagramSvg(obj.svg);
-    if (!svg) return void 0;
-    const rawTitle = typeof obj.title === "string" ? obj.title : typeof obj.caption === "string" ? obj.caption : "";
-    const title = rawTitle.replace(/<[^>]+>/g, "").trim().slice(0, 140);
-    return title ? { title, svg } : { svg };
-  }
-  return void 0;
+  if (!raw || typeof raw !== "object") return void 0;
+  const obj = raw;
+  const mermaid = sanitizeMermaidDiagram(obj.mermaid);
+  if (!mermaid) return void 0;
+  const rawTitle = typeof obj.title === "string" ? obj.title : typeof obj.caption === "string" ? obj.caption : "";
+  const title = rawTitle.replace(/<[^>]+>/g, "").trim().slice(0, 140);
+  return title ? { title, mermaid } : { mermaid };
 }
 
 // server/notesService.ts
@@ -5698,7 +5693,8 @@ CRITICAL INSTRUCTIONS:
      - "heading": The specific academic heading or topic name from the text
      - "explanation": Comprehensive, lucid explanation of the principles and derivations
      - "bullets": Array of 3 to 8 detailed bullets with formulas, mechanisms, and key facts
-     - "diagram": (OPTIONAL \u2014 include whenever a visual diagram makes a problem, geometry, physical setup, circuit, graph, vector, or process clearer; otherwise set to null) An object {"title": "Short diagram caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} using ONLY clean static SVG shapes (<line>, <rect>, <circle>, <ellipse>, <polygon>, <path>, <text>, <defs><marker> for arrows), clear labels, generous spacing, and palette colors (#724060 plum, #A070A1 mauve, #2563EB blue, #059669 green, #D97706 amber, #1F2937 dark text) on a white background.
+     - "diagram": (OPTIONAL \u2014 include ONLY for the 1 or 2 most important sections where a structured step-by-step derivation flow, problem-solving decision tree, comparison map, or process diagram genuinely helps understanding; set to null for all other sections) An object {"title": "Short diagram caption", "mermaid": "flowchart LR
+  A["Step 1: Setup"] --> B["Step 2: Choose dq"] --> C["Step 3: Integrate"]"} using valid Mermaid syntax (flowchart TD/LR, stateDiagram-v2, sequenceDiagram, or mindmap). Rules: quote every node label in double quotes if it has punctuation/parentheses, use plain text inside labels (NO LaTeX backslashes or HTML tags inside Mermaid), 4 to 8 meaningful nodes max.
    - "revisionReminders": Array of 3 to 5 high-yield active recall questions or reminders to test mastery.`;
   const userPrompt = `Create complete, highly structured study notes titled '${cleanTitle}' covering the requested scope: '${source.scopeLabel}'.
 
@@ -5734,7 +5730,8 @@ Return ONLY a valid JSON object with:
   * "heading": Specific section/topic title from the text
   * "explanation": Detailed 4-to-6 sentence explanation explaining the theory, physical/logical intuition, and step-by-step derivations in this section
   * "bullets": Array of 5 to 8 detailed, full-sentence bullet points containing every definition, formula, unit, worked example calculation, and exam tip from this section
-  * "diagram": Optional {"title": "Caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} for problems, geometry, forces, fields, circuits, graphs, or processes (clean labeled static SVG shapes + arrow markers only; set to null if not helpful)
+  * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR
+  A["Input"] --> B["Process"] --> C["Result"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, plain text labels in double quotes, NO HTML or raw SVG)
 - "revisionReminders": Array of 2 active recall questions from this part
 
 DOCUMENT PART ${idx + 1} CONTENT:
@@ -5857,7 +5854,8 @@ Return ONLY a valid JSON object with:
    - "keyTakeaways": Array of 3 to 5 detailed bullet takeaways
    - "commonMistakes": Array of 1 to 2 common exam pitfalls from this section
    - "mnemonic": A memory cue or rule of thumb
-   - "diagram": Optional {"title": "Short caption", "svg": "<svg viewBox=\\"0 0 480 220\\" xmlns=\\"http://www.w3.org/2000/svg\\">...</svg>"} whenever a labeled visual diagram clarifies a problem setup, geometry, force/field vectors, circuit, graph, or mechanism (clean static SVG shapes + arrow markers only; set to null if not needed)
+   - "diagram": Optional (include on only the 1 or 2 blocks where a structured derivation flow, problem-solving decision tree, or comparison map genuinely clarifies the concept; set to null for other blocks): {"title": "Short caption", "mermaid": "flowchart LR
+  A["Given"] --> B["Method"] --> C["Formula"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 quoted plain-text nodes, NO HTML or raw SVG)
 6. "selfCheck": Array of 4 rapid self-verification questions from the document.`
       },
       {

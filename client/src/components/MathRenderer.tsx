@@ -45,6 +45,8 @@ export const MathRenderer: React.FC<MathRendererProps> = ({ content, className =
     const isPureLatex =
       !trimmed.includes("$") &&
       !trimmed.includes("\\[") &&
+      !trimmed.includes("\\(") &&
+      !trimmed.includes("\\)") &&
       !hasPlainEnglishWords &&
       (/(\\[a-zA-Z]+|\^|_|\{|\}|\\times|\\cdot|\\frac|\\tau|\\vec|\\pi|\\epsilon|\\sigma|\\theta|\\int|\\sum)/.test(trimmed) &&
         !trimmed.includes("\n") &&

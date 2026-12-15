@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { filterGenuineQuote } from "../shared/quoteFilter";
-import { normalizeDiagram, sanitizeDiagramSvg } from "../shared/safeDiagram";
+import { normalizeDiagram, sanitizeMermaidDiagram } from "../shared/safeDiagram";
 import { safeParseJSON } from "./_core/llm";
 import { repairCorruptedLatex } from "../client/src/components/MathRenderer";
 
@@ -52,21 +52,20 @@ describe("LaTeX JSON escaping and corruption repair", () => {
   });
 });
 
-describe("Safe SVG diagram sanitization", () => {
-  it("accepts clean static geometric SVG diagrams", () => {
-    const svg =
-      '<svg viewBox="0 0 480 200" xmlns="http://www.w3.org/2000/svg"><line x1="40" y1="100" x2="240" y2="100" stroke="#724060" stroke-width="6"/><text x="140" y="85">Charged Rod L</text></svg>';
-    const norm = normalizeDiagram({ title: "Charged Rod Potential Setup", svg });
-    expect(norm).toEqual({ title: "Charged Rod Potential Setup", svg });
+describe("Safe Mermaid diagram sanitization", () => {
+  it("accepts clean structured Mermaid diagrams and strips code fences", () => {
+    const code = '```mermaid\nflowchart LR\n  A["Charged Rod (L, Q)"] --> B["Element dq = lambda dx"]\n  B --> C["Integrate V = k int dq/r"]\n```';
+    const norm = normalizeDiagram({ title: "Electric Potential Derivation Steps", mermaid: code });
+    expect(norm?.title).toBe("Electric Potential Derivation Steps");
+    expect(norm?.mermaid.startsWith("flowchart LR")).toBe(true);
   });
 
-  it("rejects scripts, event handlers, foreignObject, external refs, and empty SVGs", () => {
-    expect(sanitizeDiagramSvg('<svg><script>alert(1)</script><line x1="0" y1="0" x2="10" y2="10"/></svg>')).toBeNull();
-    expect(sanitizeDiagramSvg('<svg onload="alert(1)"><rect width="10" height="10"/></svg>')).toBeNull();
-    expect(sanitizeDiagramSvg('<svg><foreignObject><div>hi</div></foreignObject><rect width="10" height="10"/></svg>')).toBeNull();
-    expect(sanitizeDiagramSvg('<svg><image href="https://evil.example/x.png"/><rect width="10" height="10"/></svg>')).toBeNull();
-    expect(sanitizeDiagramSvg('<svg><use href="#x"/><rect width="10" height="10"/></svg>')).toBeNull();
-    expect(sanitizeDiagramSvg('<svg><text>no shapes</text></svg>')).toBeNull();
+  it("rejects scripts, click directives, HTML tags, init overrides, raw SVG, and 1-node stubs", () => {
+    expect(sanitizeMermaidDiagram('flowchart TD\n  A["hi"] --> B["<script>alert(1)</script>"]')).toBeNull();
+    expect(sanitizeMermaidDiagram('flowchart TD\n  A["hi"] --> B["go"]\n  click A "javascript:alert(1)"')).toBeNull();
+    expect(sanitizeMermaidDiagram('%%{init: {"securityLevel":"loose"}}%%\nflowchart TD\n  A --> B\n  B --> C')).toBeNull();
+    expect(sanitizeMermaidDiagram('flowchart TD\n  A["only one line"]')).toBeNull();
+    expect(normalizeDiagram({ title: "Old raw SVG", svg: "<svg><circle r='5'/></svg>" })).toBeUndefined();
   });
 });
 
