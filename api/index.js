@@ -2077,7 +2077,7 @@ function getStorageSupabase() {
   return supabaseStorageClient;
 }
 function isProductionRuntime() {
-  return Boolean(ENV.isProduction || process.env.VERCEL || process.env.LAMBDA_TASK_ROOT || process.env.NETLIFY);
+  return Boolean(ENV.isProduction || process.env.VERCEL || process.env.LAMBDA_TASK_ROOT);
 }
 function getLocalUploadsDir() {
   return path.resolve(process.cwd(), "uploads");
@@ -7005,7 +7005,7 @@ function securityHeadersMiddleware(env = process.env) {
       res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
     }
     const path4 = req.path || req.url || "";
-    if (/^\/(?:api|trpc|\.netlify|manus-storage)(?:\/|$)/.test(path4) || path4 === "/health") {
+    if (/^\/(?:api|trpc|manus-storage)(?:\/|$)/.test(path4) || path4 === "/health") {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Content-Security-Policy", API_CSP);
     } else {
@@ -7161,9 +7161,6 @@ function createExpressApp() {
   app2.use(corsMiddleware());
   app2.use((req, _res, next) => {
     req.url = resolveApiUrl2(req);
-    if (req.url.startsWith("/.netlify/functions/api")) {
-      req.url = req.url.replace("/.netlify/functions/api", "/api");
-    }
     next();
   });
   let lastFloodLog = 0;
@@ -7423,11 +7420,9 @@ function createExpressApp() {
       }
     }
   });
-  app2.use("/.netlify/functions/api/trpc", trpcHandler);
-  app2.use("/.netlify/functions/api/api/trpc", trpcHandler);
   app2.use("/api/trpc", trpcHandler);
   app2.use("/trpc", trpcHandler);
-  app2.use(["/api", "/trpc", "/.netlify"], (_req, res) => {
+  app2.use(["/api", "/trpc"], (_req, res) => {
     res.status(404).json({ error: { message: "Route not found." } });
   });
   app2.use((err, req, res, _next) => {

@@ -195,7 +195,10 @@ describe("deployment configuration", () => {
   });
 
   it("CI never hands the service-role key to the build step", () => {
-    expect(read(".github/workflows/deploy.yml")).not.toMatch(/SUPABASE_SERVICE_ROLE_KEY/);
+    const workflows = trackedFiles().filter(f => f.startsWith(".github/workflows/"));
+    expect(workflows.length).toBeGreaterThan(0);
+    for (const w of workflows) expect(read(w), w).not.toMatch(/SUPABASE_SERVICE_ROLE_KEY/);
+    expect(workflows.some(w => /deploy/i.test(w))).toBe(false); // no second deploy pipeline next to Vercel
   });
 
   it("no privileged key is referenced by client code", () => {

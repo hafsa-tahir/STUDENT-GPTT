@@ -96,12 +96,9 @@ export function createExpressApp() {
   // Strict, allowlist-based CORS (unapproved origins are rejected; credentials only for approved origins)
   app.use(corsMiddleware());
 
-  // Normalize Netlify / Vercel serverless function path prefixes
+  // Normalize the Vercel serverless function path (rewritten /api/* requests)
   app.use((req, _res, next) => {
     req.url = resolveApiUrl(req);
-    if (req.url.startsWith("/.netlify/functions/api")) {
-      req.url = req.url.replace("/.netlify/functions/api", "/api");
-    }
     next();
   });
 
@@ -385,13 +382,11 @@ export function createExpressApp() {
     },
   });
 
-  app.use("/.netlify/functions/api/trpc", trpcHandler);
-  app.use("/.netlify/functions/api/api/trpc", trpcHandler);
   app.use("/api/trpc", trpcHandler);
   app.use("/trpc", trpcHandler);
 
   // Catch-all JSON fallback for any unhandled API requests
-  app.use(["/api", "/trpc", "/.netlify"], (_req, res) => {
+  app.use(["/api", "/trpc"], (_req, res) => {
     res.status(404).json({ error: { message: "Route not found." } });
   });
 

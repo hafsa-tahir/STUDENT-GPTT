@@ -193,24 +193,9 @@ StudentGPT is pre-configured for seamless full-stack deployment on Vercel:
 4. Under **Environment Variables**, paste the keys defined in your `.env` file (`DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `GROQ_API_KEYS`, `GEMINI_API_KEYS`, `OPENROUTER_API_KEY`, etc.).
 5. Click **Deploy**. Vercel will build the frontend assets into `dist/public` and mount the Express API handler via `api/index.ts`.
 
-### Deploying to Netlify
+### Deploying (Vercel)
 
-StudentGPT includes native Netlify serverless configurations in `netlify.toml`:
-1. Link your GitHub repository in Netlify.
-2. Build command: `npm run build`
-3. Publish directory: `dist/public`
-4. Functions directory: `netlify/functions`
-5. Configure environment variables in Netlify Site Settings.
-
-### Deploying to Render / Railway / Docker
-For persistent Node.js servers, start the pre-compiled server:
-```bash
-npm run build
-npm start
-```
-The production server listens on the port defined by `PORT` (default `3000`).
-
----
+StudentGPT is deployed on **Vercel** from the `main` branch (`vercel.json`: static client in `dist/public`, API as the serverless function `api/index.js`, daily cleanup cron). Configure the environment variables listed in `.env.example` for Production and Preview. Security configuration: see `security/SECURITY_DEPLOYMENT_CHECKLIST.md`.
 
 ## License
 

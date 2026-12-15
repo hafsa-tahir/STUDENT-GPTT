@@ -31,7 +31,7 @@ export function resolveApiUrl(req: {
     return urlStr;
   }
 
-  // 2. Check matched path headers from Vercel / Netlify / reverse proxy
+  // 2. Check matched path headers from Vercel / reverse proxy
   const headers = req.headers || {};
   const rawPath =
     headers["x-matched-path"] ||

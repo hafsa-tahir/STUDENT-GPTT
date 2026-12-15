@@ -132,3 +132,7 @@ android/local.properties
 
 __pycache__/
 *.pyc
+
+# Built Android packages are distributed outside git
+*.apk
+*.aab

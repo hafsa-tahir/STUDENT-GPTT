@@ -102,7 +102,7 @@ Actions (all within semver ranges except one 0.x minor): removed unused `@aws-sd
 4. HF Space still public until the owner redeploys it with the secret (SEC-11). Prompt-injection controls reduce but cannot eliminate model manipulation; the model has no tools and every output is bounded/validated/escaped.
 5. SEC-32: runtime DB user has administrator rights.
 6. CSP is Report-Only until verified in browsers/WebView; Android `<access origin="*"/>` + broad FileProvider path unchanged; no APK built/tested.
-7. `deploy.yml` (Netlify) auto-deploys every push to `main` with tag-pinned actions.
+7. ~~`deploy.yml` (Netlify) auto-deploys every push to `main`~~ — resolved 2026-12-15: Netlify workflow, `netlify.toml`, Netlify function and `render.yaml` removed; Vercel is the only deployment.
 8. Tokens in `localStorage` (SEC-30).
 9. Functional regression verified at unit/HTTP/build level and by a mocked-network flow, **not** by a logged-in browser session.
 10. RU consumption on TiDB is an estimate (10�20 % of the free quota at 6,000 AI requests/day), not a measurement.

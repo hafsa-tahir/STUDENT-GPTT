@@ -118,7 +118,7 @@ export function securityHeadersMiddleware(env: NodeJS.ProcessEnv = process.env) 
       res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
     }
     const path = req.path || req.url || "";
-    if (/^\/(?:api|trpc|\.netlify|manus-storage)(?:\/|$)/.test(path) || path === "/health") {
+    if (/^\/(?:api|trpc|manus-storage)(?:\/|$)/.test(path) || path === "/health") {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Content-Security-Policy", API_CSP);
     } else {

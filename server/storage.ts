@@ -47,7 +47,7 @@ export function getStorageSupabase() {
 }
 
 function isProductionRuntime(): boolean {
-  return Boolean(ENV.isProduction || process.env.VERCEL || process.env.LAMBDA_TASK_ROOT || process.env.NETLIFY);
+  return Boolean(ENV.isProduction || process.env.VERCEL || process.env.LAMBDA_TASK_ROOT);
 }
 
 export function getLocalUploadsDir(): string {
