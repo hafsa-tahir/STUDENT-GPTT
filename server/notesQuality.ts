@@ -119,7 +119,25 @@ export function extractDocumentTitle(rawText: string, fallbackFilename: string):
 
 export interface DocumentSectionSlice {
   heading: string;
+  subheadings: string[];
   text: string;
+}
+
+/** Extracts numbered subheadings (e.g. "1.3 Equipotential surfaces", "4.1 Strategy: build the disk from rings") inside a segment. */
+export function extractSubheadings(segmentText: string): string[] {
+  const subs: string[] = [];
+  const seen = new Set<string>();
+  const re = /(?:^|\n\s*|\.\s+|\s)(\d{1,2}\.\d{1,2})\s+([A-Z][A-Za-z0-9&,'’\-:()?\s]{3,70}?)(?=\s+(?:A\s|An\s|The\s|In\s|For\s|We\s|By\s|When\s|Because\s|Suppose\s|Consider\s|Let\s|Every\s|Each\s|If\s|To\s|Since\s|Note\s|Figure\s|Table\s|Example\s|\d+\.\d+)|\.\s|\n|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segmentText)) !== null) {
+    const num = m[1];
+    const title = m[2].replace(/\s+/g, " ").trim().replace(/[.:]+$/, "");
+    if (title.length >= 3 && !seen.has(num)) {
+      seen.add(num);
+      subs.push(`${num} ${title}`);
+    }
+  }
+  return subs;
 }
 
 /**
@@ -131,10 +149,10 @@ export function splitIntoSemanticSegments(cleanedText: string, maxChunkChars = 5
   const text = cleanedText.trim();
   if (!text) return [];
 
-  // Match major top-level headings: e.g. "\n1 Foundations: what we are...", " 2 Uniformly Charged Rod", "3 Uniformly Charged Ring"
-  // Require a standalone integer 1..15 (NOT 1.1) followed by a capitalized title and then a subsection (1.1) or body text
+  // Match major top-level headings: e.g. "\n1 Foundations: what we are actually computing", "2 Uniformly Charged Rod", "4 Uniformly Charged Disk"
+  // Stop cleanly before a subsection number (1.1), newline, or sentence start
   const headingRe =
-    /(?:^|\n\s*|\.\s+|\d\s+)(\d{1,2})\s+([A-Z][A-Za-z&,'’\-:]{2,}(?:\s+[A-Za-z&,'’\-:()]{2,}){0,8})(?=\s+\d+\.\d+\b|\s+[A-Z][a-z]|\n|$)/g;
+    /(?:^|\n\s*|\.\s+|\d\s+)(\d{1,2})\s+([A-Z][A-Za-z&,'’\-:]{2,}(?:\s+[A-Za-z&,'’\-:()]{2,}){0,9})(?=\s+\d+\.\d+\b|\n|$)/g;
 
   const hits: Array<{ index: number; num: number; heading: string }> = [];
   let expectedMin = 1;
@@ -179,7 +197,7 @@ export function splitIntoSemanticSegments(cleanedText: string, maxChunkChars = 5
       if (sliceText.length < 60) continue;
 
       if (sliceText.length <= maxChunkChars) {
-        slices.push({ heading: hits[i].heading, text: sliceText });
+        slices.push({ heading: hits[i].heading, subheadings: extractSubheadings(sliceText), text: sliceText });
       } else {
         // Split oversized section cleanly on sentence boundaries
         let pos = 0;
@@ -194,6 +212,7 @@ export function splitIntoSemanticSegments(cleanedText: string, maxChunkChars = 5
           if (sub.length >= 60) {
             slices.push({
               heading: part === 1 ? hits[i].heading : `${hits[i].heading} (Part ${part})`,
+              subheadings: extractSubheadings(sub),
               text: sub,
             });
             part++;
@@ -217,7 +236,7 @@ export function splitIntoSemanticSegments(cleanedText: string, maxChunkChars = 5
     }
     const sub = text.slice(pos, cut).trim();
     if (sub.length >= 80) {
-      fallback.push({ heading: `Part ${part++}`, text: sub });
+      fallback.push({ heading: `Part ${part++}`, subheadings: extractSubheadings(sub), text: sub });
     }
     pos = cut;
   }

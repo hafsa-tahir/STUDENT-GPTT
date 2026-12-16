@@ -8,6 +8,7 @@ import {
   deduplicateSections,
   evaluateNumericLatex,
   extractDocumentTitle,
+  extractSubheadings,
   findMissingSegments,
   findNumericMismatches,
   fixTruncatedSentence,
@@ -69,6 +70,10 @@ describe("Safe Mermaid diagram sanitization", () => {
     const norm = normalizeDiagram({ title: "Electric Potential Derivation Steps", mermaid: code });
     expect(norm?.title).toBe("Electric Potential Derivation Steps");
     expect(norm?.mermaid.startsWith("flowchart LR")).toBe(true);
+    // Auto-quotes unquoted node labels containing parentheses so Mermaid never fails to parse them
+    const unquoted = sanitizeMermaidDiagram("flowchart LR\n  A[Define V(z)=kQ/r] --> B[Differentiate: E_z = -dV/dz]\n  B --> C[Result: E_z]");
+    expect(unquoted).toContain('A["Define V(z)=kQ/r"]');
+    expect(unquoted).toContain('B["Differentiate: E_z = -dV/dz"]');
   });
 
   it("rejects scripts, click directives, HTML tags, init overrides, raw SVG, and 1-node stubs", () => {
@@ -107,6 +112,10 @@ describe("Notes quality pipeline (cleaning, title, semantic split, filler, dedup
     expect(headings).toContain("Uniformly Charged Rod");
     expect(headings).toContain("Uniformly Charged Ring");
     expect(headings).toContain("Uniformly Charged Disk");
+    expect(extractSubheadings("1.1 What is electric potential? A test charge... 1.3 Equipotential surfaces The potential is constant.")).toEqual([
+      "1.1 What is electric potential?",
+      "1.3 Equipotential surfaces",
+    ]);
   });
 
   it("rejects filler and TOC sections, deduplicates overlapping sections, and fixes cut-off sentences", () => {

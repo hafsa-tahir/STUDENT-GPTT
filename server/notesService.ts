@@ -400,23 +400,19 @@ export async function generateStudyNotes(userId: number, input: SourceInput & { 
   const systemPrompt = `You are a distinguished academic professor and master notes author. 
 Your objective is to produce exhaustive, fully comprehensive, and rigorous academic study notes based entirely on the provided document text.
 
-CRITICAL INSTRUCTIONS:
-1. EXHAUSTIVE COVERAGE: Read the provided document text completely. Include EVERY key concept, definition, mechanism, formula, equation, theorem, process, principle, and worked example present in the text. No significant concept or detail from the source text should be omitted.
-2. STRUCTURED BY TOPIC/HEADING: Organize the notes into clear, logical, sequential sections corresponding to the headings, parts, and themes in the document.
-3. IN-DEPTH EXPLANATIONS: For each section, provide a thorough, articulate academic explanation (not just a one-liner).
+CRITICAL INSTRUCTIONS (ZERO-OMISSION & ZERO-ADDITION MODE):
+1. ZERO OMISSIONS: Read the provided PDF text completely. Capture EVERY heading, subheading, definition, unit, constant, formula, derivation step, limiting case, summary table row, conceptual rule, common mistake, and worked example present in the PDF. Do NOT skip a single subheading or equation.
+2. ZERO EXTERNAL ADDITIONS: Include ONLY facts, definitions, formulas, and examples explicitly stated in the provided PDF text. Do NOT add outside knowledge, invented formulas, or unverified commentary that is not in the PDF.
+3. STRUCTURED BY PDF HEADINGS: Mirror the PDF's own headings and subheadings in order, explaining each clearly and thoroughly from the PDF text.
 4. MATHEMATICAL & SCIENTIFIC FIDELITY (ZERO TOLERANCE FOR ALGEBRA/SIGN/UNIT ERRORS):
-   - Typeset all mathematical and physics expressions using standard LaTeX delimiters:
-     * Inline math: use single dollar signs, e.g., $q = n e$, $\tau = \vec{p} \times \vec{E}$, $U = -\vec{p} \cdot \vec{E}$.
-     * Key equations & derivations: use display math with double dollar signs on separate lines, e.g.:
-       $$E_{\text{axis}} = \frac{2kqd}{(z^2 - d^2/4)^2} \approx \frac{2kp}{z^3} \quad (z \gg d)$$
-   - COPY FORMULAS EXACTLY FROM THE SOURCE TEXT. Verify dimensions/units on every formula — never add or drop a factor (e.g. never add an extra length $L$ that breaks units).
-   - PRESERVE NUMERICAL SUBSTITUTIONS EXACTLY AS WRITTEN IN THE SOURCE: double-check numerator vs denominator so the expression evaluates to the stated numerical answer.
-   - CHECK VECTOR DIRECTIONS AND PHYSICAL CONSISTENCY: e.g. $\mathbf{E} = -\nabla V$ means $\mathbf{E}$ is perpendicular to equipotential surfaces and parallel to $-\nabla V$ (never contradict $\mathbf{E} = -\nabla V$ by writing $\mathbf{E} \perp \nabla V$).
-   - ALWAYS STATE SIGN/DOMAIN CONDITIONS from the source (e.g. "for $Q > 0$", "when $z \gg R$", exact integration limits).
-   - For mathematical derivations or worked problems, present them step-by-step with SI units and far-field/limiting checks.
+   - ALWAYS typeset EVERY mathematical symbol, variable, and equation using standard LaTeX delimiters ($...$ inline, $$...$$ display) — NEVER write bare Unicode math like σ or √(r^2+z^2) outside $...$.
+   - COPY EVERY FORMULA VERBATIM FROM THE PDF TEXT. NEVER re-derive from memory and NEVER add or drop a factor (e.g. keep 1/L in V = (kQ/L) ln((a+L)/a), keep 1/2 in σR/(2ε₀), never add an extra L to E = kQ/[a(a+L)]).
+   - PRESERVE NUMERICAL SUBSTITUTIONS EXACTLY AS IN THE PDF so every displayed expression evaluates to its stated numerical answer.
+   - CHECK VECTOR DIRECTIONS AND PHYSICAL CONSISTENCY: e.g. $\mathbf{E} = -\nabla V$ means $\mathbf{E}$ is perpendicular to equipotential surfaces and parallel to $-\nabla V$ (never contradict $\mathbf{E} = -\nabla V$).
+   - ALWAYS STATE SIGN/DOMAIN CONDITIONS from the PDF (e.g. "for $Q > 0$", "when $z \gg R$", exact integration limits).
    - NEVER leave a sentence cut off mid-thought: every explanation and bullet MUST end with proper punctuation.
-5. DETAILED BULLET POINTS & NO FILLER: Under each section, include detailed, high-yield bullet points capturing formulas, nuances, quantitative values, worked examples, summary tables, and exact terminology from the text. NEVER output placeholder text ("Fundamental concept detail", "Core academic principles...") or paste the Table of Contents as a section.
-6. GROUNDED IN TRUTH & NO DUPLICATION: Rely strictly on the supplied document. Cover each topic ONCE under its proper heading — never repeat the same derivation across multiple sections. Do not invent details.
+5. DETAILED BULLET POINTS & NO FILLER: NEVER output placeholder text ("Fundamental concept detail", "Core academic principles...") or paste the Table of Contents as a section.
+6. NO DUPLICATION: Cover each heading and derivation ONCE — never repeat content belonging to another section.
 7. RETURN VALID JSON: Return a JSON object with:
    - "overview": A thorough 2-3 paragraph academic overview of the entire material.
    - "sections": An array of 4 to 10 detailed sections, each with:
@@ -440,22 +436,29 @@ ${wrapUntrusted(source.promptContext, "DOCUMENT")}`;
   const semanticSegments = splitIntoSemanticSegments(fullDocText, 5200);
   const outlineSummary = semanticSegments.map((s, i) => `${i + 1}. ${s.heading}`).join("\n");
 
-  const runSegment = async (seg: { heading: string; text: string }, idx: number, total: number, isRecovery = false) => {
+  const runSegment = async (seg: { heading: string; subheadings: string[]; text: string }, idx: number, total: number, isRecovery = false) => {
+    const subheadingList =
+      seg.subheadings.length > 0
+        ? `\nREQUIRED SUBHEADINGS IN THIS SEGMENT (every single one MUST be covered — do NOT skip any):\n${seg.subheadings.map(s => `- ${s}`).join("\n")}\n`
+        : "";
     const segPrompt = `Document Title: ${cleanTitle}
 Full Document Outline (for context ONLY — do NOT repeat sections belonging to other parts):
 ${outlineSummary}
 
-Assigned Section (${idx + 1} of ${total}): ${seg.heading}
-${isRecovery ? "RECOVERY PASS: This major section was missed in the first pass. Cover it completely and accurately.\n" : ""}Read ONLY this assigned section carefully. Capture EVERY definition, unit, exact formula ($...$ / $$...$$), substitution, limiting case, summary table row, and worked example in this section. Copy numerical substitutions verbatim so the math evaluates to the exact stated answer. Every sentence must be complete.
+Assigned Section (${idx + 1} of ${total}): ${seg.heading}${subheadingList}
+${isRecovery ? "RECOVERY PASS: This major section was missed in the first pass. Cover it completely and accurately.\n" : ""}STRICT RULES:
+- Extract ONLY from the assigned PDF text below — do NOT add any outside fact, formula, or commentary that is not in the PDF.
+- Do NOT miss any subheading, definition, unit, equation, condition, table row, or worked example in this assigned text.
+- Copy every formula's exact factors, signs, and denominators verbatim from the PDF and wrap ALL math in $...$ or $$...$$ (never bare Unicode math outside $...$). Every sentence must be complete.
 
 Return ONLY a valid JSON object with:
-- "overview": "Write a 2-sentence summary of the concepts covered in this assigned section"
-- "sections": Array of 1 to 3 thorough, non-overlapping sections covering ONLY the assigned text below, each with:
-  * "heading": Specific section/topic title from the text (no "[Page N]" or Table of Contents)
-  * "explanation": Detailed 3-to-5 sentence explanation of the theory, physical/logical intuition, and derivation strategy
-  * "bullets": Array of 4 to 8 complete, full-sentence bullet points containing every definition, unit, exact formula, condition (e.g. Q > 0), and worked example calculation from this section
-  * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR\n  A[\"Input\"] --> B[\"Process\"] --> C[\"Result\"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, plain text labels in double quotes, NO HTML or raw SVG)
-- "revisionReminders": Array of 1 to 2 active recall questions from this section
+- "overview": "Write a 2-sentence summary strictly of the concepts in this assigned section"
+- "sections": Array of 1 to 4 thorough, non-overlapping sections mirroring the PDF headings/subheadings below, each with:
+  * "heading": Exact heading/subheading from the PDF text (no "[Page N]" or Table of Contents)
+  * "explanation": Detailed 3-to-5 sentence explanation grounded strictly in the PDF text
+  * "bullets": Array of 4 to 8 complete, full-sentence bullet points capturing EVERY definition, unit, verbatim formula in $...$, condition (e.g. $Q > 0$), and worked example calculation from this section
+  * "diagram": Optional (include on at most 1 key section in this part where a derivation flow, comparison, or process map genuinely helps; otherwise null): {"title": "Caption", "mermaid": "flowchart LR\n  A[\"Input\"] --> B[\"Process\"] --> C[\"Result\"]"} (valid Mermaid flowchart/mindmap/stateDiagram-v2, 4-7 nodes, ALWAYS wrap every node label in double quotes, NO HTML or raw SVG)
+- "revisionReminders": Array of 1 to 2 active recall questions strictly from this section
 
 ASSIGNED SECTION CONTENT:
 ${wrapUntrusted(seg.text, "DOCUMENT")}`;

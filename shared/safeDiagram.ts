@@ -34,7 +34,16 @@ export function sanitizeMermaidDiagram(raw: unknown): string | null {
   // Must have at least 3 meaningful lines (header + >= 2 nodes/edges) so we never render a useless 1-box stub
   if (lines.length < 3) return null;
 
-  return code;
+  // Auto-quote Mermaid node labels like A[Define V(z)=kQ/r] -> A["Define V(z)=kQ/r"] so parentheses/brackets never break parsing
+  const fixedLines = code.split(/\r?\n/).map((line, idx) => {
+    if (idx === 0 || /^\s*%%/.test(line)) return line;
+    return line.replace(/\b([A-Za-z][A-Za-z0-9_]*)\[([^\]"\n]+)\]/g, (_m, id: string, label: string) => {
+      const safe = label.replace(/"/g, "'").replace(/[\[\]]/g, " ").replace(/\s+/g, " ").trim();
+      return `${id}["${safe}"]`;
+    });
+  });
+
+  return fixedLines.join("\n");
 }
 
 export function normalizeDiagram(raw: unknown): DiagramSpec | undefined {
