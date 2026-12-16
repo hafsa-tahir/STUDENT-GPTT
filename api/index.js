@@ -5521,11 +5521,12 @@ function splitIntoSemanticSegments(cleanedText, maxChunkChars = 5200) {
       expectedMin = num + 1;
     }
   }
-  const extraRe = /(?:^|\n|\.\s+)(Worked\s+Examples|Summary(?:\s+(?:Table|and\s+Comparison|of\s+Formulas))?|Comparison\s+Table)\b/gi;
+  const extraRe = /(?:^|\n\s*|\.\s+)(?:(?:Chapter|Unit|Module|Lecture|Part|Topic|Section)\s+\d+(?:\s*[:.\-–]\s*[A-Z][^\n]{2,80})?|Worked\s+Examples|Summary(?:\s+(?:Table|and\s+Comparison|of\s+Formulas))?|Comparison\s+Table|#{1,2}\s+[A-Z][^\n]{3,80})\b/gi;
   while ((m = extraRe.exec(text4)) !== null) {
-    const idx = m.index + m[0].indexOf(m[1]);
-    if (!hits.some((h) => Math.abs(h.index - idx) < 120)) {
-      hits.push({ index: idx, num: 99, heading: m[1].trim() });
+    const label = m[0].replace(/^[\n\s.#]+/, "").replace(/\s+/g, " ").trim();
+    const idx = m.index + m[0].search(/[A-Za-z#]/);
+    if (label.length >= 5 && !hits.some((h) => Math.abs(h.index - idx) < 120)) {
+      hits.push({ index: idx, num: 99, heading: label.slice(0, 90) });
     }
   }
   hits.sort((a, b) => a.index - b.index);
@@ -5696,6 +5697,201 @@ function findMissingSegments(segments, sections) {
     }
   }
   return missing;
+}
+function replaceBalancedCommand(input, cmd, replacer, argCount) {
+  let s = input;
+  let guard = 0;
+  while (guard++ < 30) {
+    const idx = s.indexOf(cmd);
+    if (idx === -1) break;
+    let pos = idx + cmd.length;
+    const args = [];
+    let ok = true;
+    for (let a = 0; a < argCount; a++) {
+      while (pos < s.length && s[pos] === " ") pos++;
+      if (s[pos] !== "{") {
+        ok = false;
+        break;
+      }
+      let depth = 0;
+      const start = pos + 1;
+      while (pos < s.length) {
+        if (s[pos] === "{") depth++;
+        else if (s[pos] === "}") {
+          depth--;
+          if (depth === 0) {
+            args.push(s.slice(start, pos));
+            pos++;
+            break;
+          }
+        }
+        pos++;
+      }
+      if (depth !== 0) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+    s = s.slice(0, idx) + replacer(args) + s.slice(pos);
+  }
+  return s;
+}
+function evaluateNumericLatex(rawExpr) {
+  let s = (rawExpr || "").trim();
+  if (!s || s.length > 300) return null;
+  s = replaceBalancedCommand(s, "\\text", () => "", 1);
+  s = replaceBalancedCommand(s, "\\mathrm", () => "", 1);
+  s = s.replace(/\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr|bigg|Bigg|big|Big|displaystyle|,|;|!|quad|qquad|~)\b/g, "");
+  s = s.replace(/\\(?:,|;|!)/g, "");
+  s = replaceBalancedCommand(s, "\\dfrac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\tfrac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\frac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\sqrt", ([a]) => `sqrt(${a})`, 1);
+  s = s.replace(/\\times|\\cdot|×|·/g, "*").replace(/−|–/g, "-").replace(/\\pi\b|π/g, `(${Math.PI})`).replace(/\\ln\b/g, "ln").replace(/\{/g, "(").replace(/\}/g, ")").replace(/\[/g, "(").replace(/\]/g, ")").replace(/\s+/g, "");
+  const strippedFuncs = s.replace(/sqrt|ln/g, "");
+  if (/[a-zA-Z\\]/.test(strippedFuncs)) return null;
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (s.startsWith("sqrt", i)) {
+      tokens.push({ t: "fn", v: "sqrt" });
+      i += 4;
+      continue;
+    }
+    if (s.startsWith("ln", i)) {
+      tokens.push({ t: "fn", v: "ln" });
+      i += 2;
+      continue;
+    }
+    if (/[0-9.]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[0-9.]/.test(s[j])) j++;
+      const num = Number(s.slice(i, j));
+      if (!Number.isFinite(num)) return null;
+      tokens.push({ t: "num", v: num });
+      i = j;
+      continue;
+    }
+    if ("+-*/^()".includes(ch)) {
+      tokens.push({ t: "op", v: ch });
+      i++;
+      continue;
+    }
+    return null;
+  }
+  const expanded = [];
+  for (let k = 0; k < tokens.length; k++) {
+    const cur = tokens[k];
+    const prev = expanded[expanded.length - 1];
+    if (prev && (prev.t === "num" && (cur.t === "fn" || cur.t === "op" && cur.v === "(") || prev.t === "op" && prev.v === ")" && (cur.t === "num" || cur.t === "fn" || cur.t === "op" && cur.v === "("))) {
+      expanded.push({ t: "op", v: "*" });
+    }
+    expanded.push(cur);
+  }
+  let p = 0;
+  const peek = () => expanded[p];
+  const consume = () => expanded[p++];
+  const parseExpr = () => {
+    let left = parseTerm();
+    while (peek()?.t === "op" && (peek().v === "+" || peek().v === "-")) {
+      const op = consume().v;
+      const right = parseTerm();
+      left = op === "+" ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = () => {
+    let left = parsePower();
+    while (peek()?.t === "op" && (peek().v === "*" || peek().v === "/")) {
+      const op = consume().v;
+      const right = parsePower();
+      left = op === "*" ? left * right : left / right;
+    }
+    return left;
+  };
+  const parsePower = () => {
+    const base = parseUnary();
+    if (peek()?.t === "op" && peek().v === "^") {
+      consume();
+      const exp = parsePower();
+      return Math.pow(base, exp);
+    }
+    return base;
+  };
+  const parseUnary = () => {
+    if (peek()?.t === "op" && peek().v === "-") {
+      consume();
+      return -parseUnary();
+    }
+    if (peek()?.t === "op" && peek().v === "+") {
+      consume();
+      return parseUnary();
+    }
+    return parsePrimary();
+  };
+  const parsePrimary = () => {
+    const tok = peek();
+    if (!tok) return NaN;
+    if (tok.t === "num") {
+      consume();
+      return tok.v;
+    }
+    if (tok.t === "fn") {
+      consume();
+      const arg = parsePrimary();
+      return tok.v === "sqrt" ? Math.sqrt(arg) : Math.log(arg);
+    }
+    if (tok.t === "op" && tok.v === "(") {
+      consume();
+      const val = parseExpr();
+      if (peek()?.t !== "op" || peek().v !== ")") return NaN;
+      consume();
+      return val;
+    }
+    return NaN;
+  };
+  try {
+    const val = parseExpr();
+    if (p !== expanded.length || !Number.isFinite(val)) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+function findNumericMismatches(sections) {
+  const mismatches = [];
+  const mathRe = /\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\\\(([\s\S]*?)\\\)|\$(?!\s)((?:\\.|[^\$\n\\])+?)(?<!\s)\$/g;
+  for (let si = 0; si < sections.length; si++) {
+    const bullets = sections[si].bullets || [];
+    for (let bi = 0; bi < bullets.length; bi++) {
+      const bullet = bullets[bi];
+      let mm;
+      mathRe.lastIndex = 0;
+      while ((mm = mathRe.exec(bullet)) !== null) {
+        const formula = (mm[1] ?? mm[2] ?? mm[3] ?? mm[4] ?? "").trim();
+        const parts = formula.split(/(?:\\approx|≈|=)/).map((p) => p.trim()).filter(Boolean);
+        if (parts.length < 2) continue;
+        for (let k = 0; k < parts.length - 1; k++) {
+          const lhs = parts[k];
+          const rhs = parts[k + 1];
+          if (!/[+\-*/^]|\\frac|\\dfrac|\\times|\\sqrt|\\ln/.test(lhs)) continue;
+          const rhsMatch = rhs.match(/^(-?\d+(?:\.\d+)?(?:\s*(?:\\times|×)\s*10\^\{?-?\d+\}?)?)(?:\s*(?:\\,|\\;|~|\s)*(?:\\text\{[^}]*\}|[A-Za-z°/%·²³-]+))?$/);
+          if (!rhsMatch) continue;
+          const computed = evaluateNumericLatex(lhs);
+          const stated = evaluateNumericLatex(rhsMatch[1]);
+          if (computed === null || stated === null || stated === 0) continue;
+          const relErr = Math.abs(computed - stated) / Math.abs(stated);
+          if (relErr > 0.08) {
+            mismatches.push({ sectionIndex: si, bulletIndex: bi, bullet, expr: lhs, computed, stated });
+            break;
+          }
+        }
+      }
+    }
+  }
+  return mismatches;
 }
 
 // server/notesService.ts
@@ -6032,6 +6228,38 @@ ${wrapUntrusted(seg.text, "DOCUMENT")}`;
       return sec;
     });
     if (mergedSections.length > 0) {
+      const numericMismatches = findNumericMismatches(mergedSections).slice(0, 3);
+      if (numericMismatches.length > 0) {
+        try {
+          const fixPrompt = `The following worked-example bullet(s) contain an arithmetic mismatch between the written numerical expression and the stated final answer. Fix ONLY the algebraic/numerical expression so that it matches the source formula and evaluates accurately to the correct answer (keep the exact LaTeX style and units).
+
+MISMATCHES TO FIX:
+${numericMismatches.map((m, idx) => `${idx + 1}. Section "${mergedSections[m.sectionIndex].heading}" \u2014 Bullet: ${m.bullet}
+   Detected issue: "${m.expr}" evaluates to ${m.computed.toPrecision(4)}, NOT ${m.stated}.`).join("\n")}
+
+Return ONLY a JSON object: {"fixes": [{"index": 1, "bullet": "<corrected complete bullet string>"}]}`;
+          const fixResp = await invokeLLM({
+            messages: [
+              { role: "system", content: "You are a strict physics/math proofreader. Fix swapped numerators/denominators or arithmetic errors so every displayed expression evaluates to its stated result. Return valid JSON only." },
+              { role: "user", content: fixPrompt }
+            ],
+            response_format: { type: "json_object" },
+            maxTokens: 900
+          });
+          const fixParsed = safeParseJSON(
+            text3(fixResp?.choices?.[0]?.message?.content),
+            {}
+          );
+          for (const fix of Array.isArray(fixParsed.fixes) ? fixParsed.fixes : []) {
+            const m = numericMismatches[(Number(fix.index) || 0) - 1];
+            if (m && typeof fix.bullet === "string" && fix.bullet.trim().length > 15) {
+              mergedSections[m.sectionIndex].bullets[m.bulletIndex] = fixTruncatedSentence(fix.bullet.trim());
+            }
+          }
+        } catch (fixErr) {
+          console.warn("Numeric self-correction pass skipped:", fixErr);
+        }
+      }
       const coveredTitles = mergedSections.map((s) => s.heading).join("; ");
       const combinedOverview = partOverviews.length > 1 ? `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}. ${partOverviews.slice(0, 3).join(" ")}` : partOverviews[0] || `Comprehensive study notes for ${cleanTitle}, covering ${coveredTitles}.`;
       content2 = {
@@ -6108,6 +6336,11 @@ async function generateRevisionGuide(userId, input) {
       {
         role: "system",
         content: `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
+STRICT FIDELITY RULES:
+- Copy every formula, constant, unit, and numerical substitution accurately from the source text; verify dimensions/units and vector directions (e.g. E = -grad V means E is parallel to -grad V and perpendicular to equipotential surfaces).
+- Always state sign/domain conditions (e.g. "for Q > 0") and limiting cases.
+- Use clean KaTeX/LaTeX ($...$ inline, $$...$$ display). Every sentence must be complete and end with proper punctuation.
+- Cover ALL major topics/sections of the document without skipping later sections or emitting placeholder filler.
 
 Return ONLY a valid JSON object with:
 1. "oneLineSummary": A single crystal-clear 1-sentence synthesis of the document.

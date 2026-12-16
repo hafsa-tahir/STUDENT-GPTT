@@ -157,12 +157,14 @@ export function splitIntoSemanticSegments(cleanedText: string, maxChunkChars = 5
     }
   }
 
-  // Also check for an unnumbered "Worked Examples" or "Summary" section near the end if not captured
-  const extraRe = /(?:^|\n|\.\s+)(Worked\s+Examples|Summary(?:\s+(?:Table|and\s+Comparison|of\s+Formulas))?|Comparison\s+Table)\b/gi;
+  // Also check for general textbook/slide headings: Chapter/Unit/Module/Lecture/Part/Topic N, Markdown # headers, or Worked Examples / Summary
+  const extraRe =
+    /(?:^|\n\s*|\.\s+)(?:(?:Chapter|Unit|Module|Lecture|Part|Topic|Section)\s+\d+(?:\s*[:.\-–]\s*[A-Z][^\n]{2,80})?|Worked\s+Examples|Summary(?:\s+(?:Table|and\s+Comparison|of\s+Formulas))?|Comparison\s+Table|#{1,2}\s+[A-Z][^\n]{3,80})\b/gi;
   while ((m = extraRe.exec(text)) !== null) {
-    const idx = m.index + m[0].indexOf(m[1]);
-    if (!hits.some(h => Math.abs(h.index - idx) < 120)) {
-      hits.push({ index: idx, num: 99, heading: m[1].trim() });
+    const label = m[0].replace(/^[\n\s.#]+/, "").replace(/\s+/g, " ").trim();
+    const idx = m.index + m[0].search(/[A-Za-z#]/);
+    if (label.length >= 5 && !hits.some(h => Math.abs(h.index - idx) < 120)) {
+      hits.push({ index: idx, num: 99, heading: label.slice(0, 90) });
     }
   }
 
@@ -361,4 +363,234 @@ export function findMissingSegments(
     }
   }
   return missing;
+}
+
+// ---------------------------------------------------------------------------
+// Safe, zero-dependency numeric LaTeX verifier (no eval / no Function).
+// Catches arithmetic mismatches in worked examples (e.g. swapped numerator &
+// denominator giving 38 V instead of the stated 212 V).
+// ---------------------------------------------------------------------------
+
+function replaceBalancedCommand(input: string, cmd: string, replacer: (args: string[]) => string, argCount: number): string {
+  let s = input;
+  let guard = 0;
+  while (guard++ < 30) {
+    const idx = s.indexOf(cmd);
+    if (idx === -1) break;
+    let pos = idx + cmd.length;
+    const args: string[] = [];
+    let ok = true;
+    for (let a = 0; a < argCount; a++) {
+      while (pos < s.length && s[pos] === " ") pos++;
+      if (s[pos] !== "{") { ok = false; break; }
+      let depth = 0;
+      const start = pos + 1;
+      while (pos < s.length) {
+        if (s[pos] === "{") depth++;
+        else if (s[pos] === "}") {
+          depth--;
+          if (depth === 0) { args.push(s.slice(start, pos)); pos++; break; }
+        }
+        pos++;
+      }
+      if (depth !== 0) { ok = false; break; }
+    }
+    if (!ok) break;
+    s = s.slice(0, idx) + replacer(args) + s.slice(pos);
+  }
+  return s;
+}
+
+/**
+ * Evaluates a purely numeric LaTeX arithmetic expression (numbers, +, -, *, /, ^, (), \frac, \sqrt, \times, \pi, \ln).
+ * Returns null if the expression contains symbolic variables or cannot be safely parsed.
+ */
+export function evaluateNumericLatex(rawExpr: string): number | null {
+  let s = (rawExpr || "").trim();
+  if (!s || s.length > 300) return null;
+
+  // Strip units in \text{...} / \mathrm{...} and LaTeX spacing/sizing commands
+  s = replaceBalancedCommand(s, "\\text", () => "", 1);
+  s = replaceBalancedCommand(s, "\\mathrm", () => "", 1);
+  s = s.replace(/\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr|bigg|Bigg|big|Big|displaystyle|,|;|!|quad|qquad|~)\b/g, "");
+  s = s.replace(/\\(?:,|;|!)/g, "");
+
+  // Convert \dfrac / \tfrac / \frac{a}{b} -> ((a)/(b)) and \sqrt{a} -> sqrt(a)
+  s = replaceBalancedCommand(s, "\\dfrac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\tfrac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\frac", ([a, b]) => `((${a})/(${b}))`, 2);
+  s = replaceBalancedCommand(s, "\\sqrt", ([a]) => `sqrt(${a})`, 1);
+
+  // Replace standard operators & constants
+  s = s
+    .replace(/\\times|\\cdot|×|·/g, "*")
+    .replace(/−|–/g, "-")
+    .replace(/\\pi\b|π/g, `(${Math.PI})`)
+    .replace(/\\ln\b/g, "ln")
+    .replace(/\{/g, "(")
+    .replace(/\}/g, ")")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/\s+/g, "");
+
+  // Reject anything that still has unknown letters (symbolic variables like k, Q, L, R, z)
+  const strippedFuncs = s.replace(/sqrt|ln/g, "");
+  if (/[a-zA-Z\\]/.test(strippedFuncs)) return null;
+
+  // Tokenize
+  type Tok = { t: "num"; v: number } | { t: "fn"; v: "sqrt" | "ln" } | { t: "op"; v: string };
+  const tokens: Tok[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (s.startsWith("sqrt", i)) { tokens.push({ t: "fn", v: "sqrt" }); i += 4; continue; }
+    if (s.startsWith("ln", i)) { tokens.push({ t: "fn", v: "ln" }); i += 2; continue; }
+    if (/[0-9.]/.test(ch)) {
+      let j = i;
+      while (j < s.length && /[0-9.]/.test(s[j])) j++;
+      const num = Number(s.slice(i, j));
+      if (!Number.isFinite(num)) return null;
+      tokens.push({ t: "num", v: num });
+      i = j;
+      continue;
+    }
+    if ("+-*/^()".includes(ch)) {
+      tokens.push({ t: "op", v: ch });
+      i++;
+      continue;
+    }
+    return null;
+  }
+
+  // Insert implicit multiplication: 2(3) -> 2*(3), )( -> )*(, )2 -> )*2, 2sqrt -> 2*sqrt
+  const expanded: Tok[] = [];
+  for (let k = 0; k < tokens.length; k++) {
+    const cur = tokens[k];
+    const prev = expanded[expanded.length - 1];
+    if (
+      prev &&
+      ((prev.t === "num" && (cur.t === "fn" || (cur.t === "op" && cur.v === "("))) ||
+        (prev.t === "op" && prev.v === ")" && (cur.t === "num" || cur.t === "fn" || (cur.t === "op" && cur.v === "("))))
+    ) {
+      expanded.push({ t: "op", v: "*" });
+    }
+    expanded.push(cur);
+  }
+
+  // Recursive descent parser: expr -> term -> power -> unary -> primary
+  let p = 0;
+  const peek = () => expanded[p];
+  const consume = () => expanded[p++];
+
+  const parseExpr = (): number => {
+    let left = parseTerm();
+    while (peek()?.t === "op" && (peek()!.v === "+" || peek()!.v === "-")) {
+      const op = consume().v;
+      const right = parseTerm();
+      left = op === "+" ? left + right : left - right;
+    }
+    return left;
+  };
+  const parseTerm = (): number => {
+    let left = parsePower();
+    while (peek()?.t === "op" && (peek()!.v === "*" || peek()!.v === "/")) {
+      const op = consume().v;
+      const right = parsePower();
+      left = op === "*" ? left * right : left / right;
+    }
+    return left;
+  };
+  const parsePower = (): number => {
+    const base = parseUnary();
+    if (peek()?.t === "op" && peek()!.v === "^") {
+      consume();
+      const exp = parsePower();
+      return Math.pow(base, exp);
+    }
+    return base;
+  };
+  const parseUnary = (): number => {
+    if (peek()?.t === "op" && peek()!.v === "-") { consume(); return -parseUnary(); }
+    if (peek()?.t === "op" && peek()!.v === "+") { consume(); return parseUnary(); }
+    return parsePrimary();
+  };
+  const parsePrimary = (): number => {
+    const tok = peek();
+    if (!tok) return NaN;
+    if (tok.t === "num") { consume(); return tok.v; }
+    if (tok.t === "fn") {
+      consume();
+      const arg = parsePrimary();
+      return tok.v === "sqrt" ? Math.sqrt(arg) : Math.log(arg);
+    }
+    if (tok.t === "op" && tok.v === "(") {
+      consume();
+      const val = parseExpr();
+      if (peek()?.t !== "op" || peek()!.v !== ")") return NaN;
+      consume();
+      return val;
+    }
+    return NaN;
+  };
+
+  try {
+    const val = parseExpr();
+    if (p !== expanded.length || !Number.isFinite(val)) return null;
+    return val;
+  } catch {
+    return null;
+  }
+}
+
+export interface NumericMismatch {
+  sectionIndex: number;
+  bulletIndex: number;
+  bullet: string;
+  expr: string;
+  computed: number;
+  stated: number;
+}
+
+/**
+ * Scans generated notes for numerical substitutions inside math spans (e.g. `= <expr> \approx <num>`)
+ * and reports any equation whose evaluated value disagrees with the stated answer by > 8%.
+ */
+export function findNumericMismatches(sections: NoteSectionLike[]): NumericMismatch[] {
+  const mismatches: NumericMismatch[] = [];
+  const mathRe = /\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\\\(([\s\S]*?)\\\)|\$(?!\s)((?:\\.|[^\$\n\\])+?)(?<!\s)\$/g;
+
+  for (let si = 0; si < sections.length; si++) {
+    const bullets = sections[si].bullets || [];
+    for (let bi = 0; bi < bullets.length; bi++) {
+      const bullet = bullets[bi];
+      let mm: RegExpExecArray | null;
+      mathRe.lastIndex = 0;
+      while ((mm = mathRe.exec(bullet)) !== null) {
+        const formula = (mm[1] ?? mm[2] ?? mm[3] ?? mm[4] ?? "").trim();
+        // Split chained equalities: e.g. "V = formula = 2(8.99e9)... \approx 212 V"
+        const parts = formula.split(/(?:\\approx|≈|=)/).map(p => p.trim()).filter(Boolean);
+        if (parts.length < 2) continue;
+
+        for (let k = 0; k < parts.length - 1; k++) {
+          const lhs = parts[k];
+          const rhs = parts[k + 1];
+          // Only check when LHS actually has an arithmetic operation (not a plain number) and RHS is a plain number (+ optional unit)
+          if (!/[+\-*/^]|\\frac|\\dfrac|\\times|\\sqrt|\\ln/.test(lhs)) continue;
+          const rhsMatch = rhs.match(/^(-?\d+(?:\.\d+)?(?:\s*(?:\\times|×)\s*10\^\{?-?\d+\}?)?)(?:\s*(?:\\,|\\;|~|\s)*(?:\\text\{[^}]*\}|[A-Za-z°/%·²³-]+))?$/);
+          if (!rhsMatch) continue;
+
+          const computed = evaluateNumericLatex(lhs);
+          const stated = evaluateNumericLatex(rhsMatch[1]);
+          if (computed === null || stated === null || stated === 0) continue;
+
+          const relErr = Math.abs(computed - stated) / Math.abs(stated);
+          if (relErr > 0.08) {
+            mismatches.push({ sectionIndex: si, bulletIndex: bi, bullet, expr: lhs, computed, stated });
+            break;
+          }
+        }
+      }
+    }
+  }
+  return mismatches;
 }

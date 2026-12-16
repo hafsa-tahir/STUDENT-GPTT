@@ -6,8 +6,10 @@ import { repairCorruptedLatex } from "../client/src/components/MathRenderer";
 import {
   cleanDocumentText,
   deduplicateSections,
+  evaluateNumericLatex,
   extractDocumentTitle,
   findMissingSegments,
+  findNumericMismatches,
   fixTruncatedSentence,
   isFillerOrTocSection,
   splitIntoSemanticSegments,
@@ -127,5 +129,41 @@ describe("Notes quality pipeline (cleaning, title, semantic split, filler, dedup
       { heading: "Uniformly Charged Rod", explanation: "Rod derivation.", bullets: ["Linear density lambda = Q/L."] },
     ]);
     expect(missing.map(m => m.heading)).toEqual(["4. Uniformly Charged Disk"]);
+  });
+});
+
+describe("Safe numeric LaTeX verifier (catches swapped numerator/denominator in worked examples)", () => {
+  it("evaluates scientific notation, fractions, powers, and square roots accurately", () => {
+    expect(evaluateNumericLatex("2(8.99\\times 10^{9})(5.0\\times 10^{-9})\\dfrac{0.0236}{(0.10)^{2}}")).toBeCloseTo(212.164, 1);
+    expect(evaluateNumericLatex("2(8.99\\times 10^{9})(5.0\\times 10^{-9})\\dfrac{(0.10)^{2}}{0.0236}")).toBeCloseTo(38.093, 1);
+    expect(evaluateNumericLatex("\\sqrt{0.01+0.04}")).toBeCloseTo(0.2236, 3);
+    expect(evaluateNumericLatex("\\dfrac{kQ}{a(a+L)}")).toBeNull(); // symbolic -> ignored safely
+  });
+
+  it("flags the 38 V vs 212 V disk example mismatch and passes the corrected version", () => {
+    const wrong = [
+      {
+        heading: "Example 3 – Disk",
+        explanation: "Disk example.",
+        bullets: [
+          "Exact potential: $V = 2(8.99\\times10^{9})(5.0\\times10^{-9})\\dfrac{(0.10)^{2}}{0.0236}\\approx 212\\;\\text{V}$.",
+        ],
+      },
+    ];
+    const flagged = findNumericMismatches(wrong);
+    expect(flagged).toHaveLength(1);
+    expect(flagged[0].computed).toBeCloseTo(38.09, 0);
+    expect(flagged[0].stated).toBe(212);
+
+    const correct = [
+      {
+        heading: "Example 3 – Disk",
+        explanation: "Disk example.",
+        bullets: [
+          "Exact potential: $V = 2(8.99\\times10^{9})(5.0\\times10^{-9})\\dfrac{0.0236}{(0.10)^{2}}\\approx 212\\;\\text{V}$.",
+        ],
+      },
+    ];
+    expect(findNumericMismatches(correct)).toHaveLength(0);
   });
 });

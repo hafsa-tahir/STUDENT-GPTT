@@ -9,6 +9,7 @@ import {
   deduplicateSections,
   extractDocumentTitle,
   findMissingSegments,
+  findNumericMismatches,
   fixTruncatedSentence,
   isFillerOrTocSection,
   splitIntoSemanticSegments,
@@ -524,6 +525,40 @@ ${wrapUntrusted(seg.text, "DOCUMENT")}`;
     });
 
     if (mergedSections.length > 0) {
+      // Numeric arithmetic verification: if any worked example's substitution disagrees with its stated answer (>8% off),
+      // run a single fast self-correction pass so swapped numerators/denominators (e.g. 38 V vs 212 V) are fixed before saving.
+      const numericMismatches = findNumericMismatches(mergedSections).slice(0, 3);
+      if (numericMismatches.length > 0) {
+        try {
+          const fixPrompt = `The following worked-example bullet(s) contain an arithmetic mismatch between the written numerical expression and the stated final answer. Fix ONLY the algebraic/numerical expression so that it matches the source formula and evaluates accurately to the correct answer (keep the exact LaTeX style and units).
+
+MISMATCHES TO FIX:
+${numericMismatches.map((m, idx) => `${idx + 1}. Section "${mergedSections[m.sectionIndex].heading}" — Bullet: ${m.bullet}\n   Detected issue: "${m.expr}" evaluates to ${m.computed.toPrecision(4)}, NOT ${m.stated}.`).join("\n")}
+
+Return ONLY a JSON object: {"fixes": [{"index": 1, "bullet": "<corrected complete bullet string>"}]}`;
+          const fixResp = await invokeLLM({
+            messages: [
+              { role: "system", content: "You are a strict physics/math proofreader. Fix swapped numerators/denominators or arithmetic errors so every displayed expression evaluates to its stated result. Return valid JSON only." },
+              { role: "user", content: fixPrompt }
+            ],
+            response_format: { type: "json_object" },
+            maxTokens: 900
+          });
+          const fixParsed = safeParseJSON<{ fixes?: Array<{ index?: number; bullet?: string }> }>(
+            text(fixResp?.choices?.[0]?.message?.content),
+            {}
+          );
+          for (const fix of Array.isArray(fixParsed.fixes) ? fixParsed.fixes : []) {
+            const m = numericMismatches[(Number(fix.index) || 0) - 1];
+            if (m && typeof fix.bullet === "string" && fix.bullet.trim().length > 15) {
+              mergedSections[m.sectionIndex].bullets[m.bulletIndex] = fixTruncatedSentence(fix.bullet.trim());
+            }
+          }
+        } catch (fixErr) {
+          console.warn("Numeric self-correction pass skipped:", fixErr);
+        }
+      }
+
       // Whole-document overview synthesizing every covered major section (not just Part 1)
       const coveredTitles = mergedSections.map(s => s.heading).join("; ");
       const combinedOverview =
@@ -620,6 +655,11 @@ export async function generateRevisionGuide(userId: number, input: SourceInput &
       {
         role: "system",
         content: `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
+STRICT FIDELITY RULES:
+- Copy every formula, constant, unit, and numerical substitution accurately from the source text; verify dimensions/units and vector directions (e.g. E = -grad V means E is parallel to -grad V and perpendicular to equipotential surfaces).
+- Always state sign/domain conditions (e.g. "for Q > 0") and limiting cases.
+- Use clean KaTeX/LaTeX ($...$ inline, $$...$$ display). Every sentence must be complete and end with proper punctuation.
+- Cover ALL major topics/sections of the document without skipping later sections or emitting placeholder filler.
 
 Return ONLY a valid JSON object with:
 1. "oneLineSummary": A single crystal-clear 1-sentence synthesis of the document.
