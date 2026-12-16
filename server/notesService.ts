@@ -344,10 +344,11 @@ function normalizeNotesContent(raw: unknown, source: ResolvedSource) {
           : typeof item.description === "string" && item.description.trim()
             ? fixTruncatedSentence(item.description.trim())
             : "";
+      const stripBulletPrefix = (s: string) => s.replace(/^\s*(?:[-•*]|\d+[.)])\s+/, "").trim();
       const bullets = Array.isArray(item.bullets)
-        ? item.bullets.map((b: unknown) => fixTruncatedSentence(String(b).trim())).filter(Boolean)
+        ? item.bullets.map((b: unknown) => fixTruncatedSentence(stripBulletPrefix(String(b)))).filter(Boolean)
         : Array.isArray(item.points)
-          ? item.points.map((p: unknown) => fixTruncatedSentence(String(p).trim())).filter(Boolean)
+          ? item.points.map((p: unknown) => fixTruncatedSentence(stripBulletPrefix(String(p)))).filter(Boolean)
           : [];
 
       const diagram = normalizeDiagram(item.diagram);

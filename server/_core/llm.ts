@@ -408,31 +408,42 @@ function resolveCustomModelUrl(): string {
   return "";
 }
 
-function getProviderCandidates(requestedModel?: string, _isStructuredJson = false): ProviderCandidate[] {
+function getProviderCandidates(requestedModel?: string, isStructuredJson = false): ProviderCandidate[] {
   const candidates: ProviderCandidate[] = [];
 
-  // Layer 1: Custom Fine-Tuned StudentGPT LoRA Model on Hugging Face ZeroGPU (~15-30 req/day)
+  // Layer 1 (for tutoring/chat): Custom Fine-Tuned StudentGPT LoRA Model on Hugging Face ZeroGPU (~15-30 req/day).
+  // For heavy structured JSON extraction (Notes, Revision Guides, Research, Quizzes), larger models (120B/27B/Gemini)
+  // go first to avoid 7B math/JSON hallucinations, and the custom 7B model stays in the fallback chain below.
   const customUrl = resolveCustomModelUrl();
-  if (customUrl) {
-    candidates.push({
-      name: "StudentGPT-7B-Academic-Tutor (Custom LoRA)",
-      url: customUrl,
-      key: ENV.customModelApiKey || "studentgpt-custom-lora",
-      model: "StudentGPT-7B-Academic-Tutor",
-    });
+  const customCandidate: ProviderCandidate | null = customUrl
+    ? {
+        name: "StudentGPT-7B-Academic-Tutor (Custom LoRA)",
+        url: customUrl,
+        key: ENV.customModelApiKey || "studentgpt-custom-lora",
+        model: "StudentGPT-7B-Academic-Tutor",
+      }
+    : null;
+  if (customCandidate && !isStructuredJson) {
+    candidates.push(customCandidate);
   }
 
-  // Layer 2: Groq Multi-Pool (Ordered from lowest token footprint to largest: gpt-oss-20b -> qwen3.8-27b -> gpt-oss-120b -> llama)
+  // Layer 2: Groq Multi-Pool (for structured JSON prefer 120B -> 27B -> 20B for highest math/extraction accuracy)
   if (ENV.groqApiKeys.length > 0) {
     const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama"))
       ? [requestedModel]
-      : [
-          // Only models your Groq keys can actually use (verified via GET /models).
-          // llama-3.3-70b-versatile and llama-3.1-8b-instant return 404 on these keys, so they were removed.
-          "openai/gpt-oss-20b",
-          "qwen/qwen3.8-27b",
-          "openai/gpt-oss-120b",
-        ];
+      : isStructuredJson
+        ? [
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
+          ]
+        : [
+            // Only models your Groq keys can actually use (verified via GET /models).
+            // llama-3.3-70b-versatile and llama-3.1-8b-instant return 404 on these keys, so they were removed.
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-120b",
+          ];
     for (const key of ENV.groqApiKeys) {
       for (const m of groqModels) {
         candidates.push({
@@ -494,6 +505,10 @@ function getProviderCandidates(requestedModel?: string, _isStructuredJson = fals
       key: ENV.forgeApiKey,
       model: requestedModel || "gpt-4o",
     });
+  }
+
+  if (customCandidate && isStructuredJson) {
+    candidates.push(customCandidate);
   }
 
   return candidates;

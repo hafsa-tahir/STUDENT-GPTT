@@ -2707,19 +2707,24 @@ function resolveCustomModelUrl() {
   }
   return "";
 }
-function getProviderCandidates(requestedModel, _isStructuredJson = false) {
+function getProviderCandidates(requestedModel, isStructuredJson = false) {
   const candidates = [];
   const customUrl = resolveCustomModelUrl();
-  if (customUrl) {
-    candidates.push({
-      name: "StudentGPT-7B-Academic-Tutor (Custom LoRA)",
-      url: customUrl,
-      key: ENV.customModelApiKey || "studentgpt-custom-lora",
-      model: "StudentGPT-7B-Academic-Tutor"
-    });
+  const customCandidate = customUrl ? {
+    name: "StudentGPT-7B-Academic-Tutor (Custom LoRA)",
+    url: customUrl,
+    key: ENV.customModelApiKey || "studentgpt-custom-lora",
+    model: "StudentGPT-7B-Academic-Tutor"
+  } : null;
+  if (customCandidate && !isStructuredJson) {
+    candidates.push(customCandidate);
   }
   if (ENV.groqApiKeys.length > 0) {
-    const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama")) ? [requestedModel] : [
+    const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama")) ? [requestedModel] : isStructuredJson ? [
+      "openai/gpt-oss-120b",
+      "qwen/qwen3.8-27b",
+      "openai/gpt-oss-20b"
+    ] : [
       // Only models your Groq keys can actually use (verified via GET /models).
       // llama-3.3-70b-versatile and llama-3.1-8b-instant return 404 on these keys, so they were removed.
       "openai/gpt-oss-20b",
@@ -2777,6 +2782,9 @@ function getProviderCandidates(requestedModel, _isStructuredJson = false) {
       key: ENV.forgeApiKey,
       model: requestedModel || "gpt-4o"
     });
+  }
+  if (customCandidate && isStructuredJson) {
+    candidates.push(customCandidate);
   }
   return candidates;
 }
@@ -6098,7 +6106,8 @@ function normalizeNotesContent(raw, source) {
     if (item && typeof item === "object") {
       const heading = typeof item.heading === "string" && item.heading.trim() ? item.heading.trim() : typeof item.title === "string" && item.title.trim() ? item.title.trim() : "Key Concept";
       const explanation = typeof item.explanation === "string" && item.explanation.trim() ? fixTruncatedSentence(item.explanation.trim()) : typeof item.description === "string" && item.description.trim() ? fixTruncatedSentence(item.description.trim()) : "";
-      const bullets = Array.isArray(item.bullets) ? item.bullets.map((b) => fixTruncatedSentence(String(b).trim())).filter(Boolean) : Array.isArray(item.points) ? item.points.map((p) => fixTruncatedSentence(String(p).trim())).filter(Boolean) : [];
+      const stripBulletPrefix = (s) => s.replace(/^\s*(?:[-•*]|\d+[.)])\s+/, "").trim();
+      const bullets = Array.isArray(item.bullets) ? item.bullets.map((b) => fixTruncatedSentence(stripBulletPrefix(String(b)))).filter(Boolean) : Array.isArray(item.points) ? item.points.map((p) => fixTruncatedSentence(stripBulletPrefix(String(p)))).filter(Boolean) : [];
       const diagram = normalizeDiagram(item.diagram);
       const candidate = { heading, explanation, bullets, ...diagram ? { diagram } : {} };
       if (!isGenericSection(heading, bullets) && !isFillerOrTocSection(candidate)) {
