@@ -1,3 +1,4 @@
+import { MAX_SERVERLESS_JSON_BYTES, MAX_SERVERLESS_UPLOAD_BYTES } from "../../shared/documentIntegrity";
 /**
  * Upload hardening helpers: real file-signature detection, filename sanitising and bounded image data URLs.
  * Limits are env-configurable. NOTE: Vercel serverless functions reject request bodies above ~4.5 MB at the
@@ -11,11 +12,13 @@ function envInt(name: string, fallback: number): number {
 
 export const UPLOAD_LIMITS = {
   get maxPdfBytes() {
-    return envInt("UPLOAD_MAX_PDF_MB", 25) * 1024 * 1024;
+    const configured = envInt("UPLOAD_MAX_PDF_MB", 25) * 1024 * 1024;
+    return process.env.VERCEL ? Math.min(configured, MAX_SERVERLESS_UPLOAD_BYTES) : configured;
   },
   /** Body limit for the JSON upload variant (extracted text + page images + optional base64 PDF). */
   get maxJsonBytes() {
-    return envInt("UPLOAD_MAX_JSON_MB", 6) * 1024 * 1024;
+    const configured = envInt("UPLOAD_MAX_JSON_MB", 6) * 1024 * 1024;
+    return process.env.VERCEL ? Math.min(configured, MAX_SERVERLESS_JSON_BYTES) : configured;
   },
   get maxExtractedChars() {
     return envInt("UPLOAD_MAX_EXTRACTED_CHARS", 1_500_000);

@@ -99,7 +99,7 @@ describe("llm.ts integration", () => {
     expect(safeParseJSON("not json at all", { fb: 1 } as any)).toEqual({ fb: 1 });
   });
 
-  it("the HF shared secret is sent as the 4th input only when HF_SPACE_API_SECRET is configured", async () => {
+  it("HF is skipped without its secret and authenticates configured requests", async () => {
     const bodies: any[] = [];
     const run = async (secret: string | undefined) => {
       if (secret === undefined) delete process.env.HF_SPACE_API_SECRET; else process.env.HF_SPACE_API_SECRET = secret;
@@ -115,11 +115,11 @@ describe("llm.ts integration", () => {
       vi.restoreAllMocks();
     };
     await run(undefined);
-    expect(bodies).toHaveLength(1); // the Space candidate IS exercised (default CUSTOM_MODEL_API_URL)
+    expect(bodies).toHaveLength(0); // Never call the Space anonymously.
     await run("a-long-random-shared-secret-value");
     delete process.env.HF_SPACE_API_SECRET;
-    expect(bodies[0].data).toHaveLength(3);
-    expect(bodies[1].data).toHaveLength(4);
-    expect(bodies[1].data[3]).toBe("a-long-random-shared-secret-value");
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].data).toHaveLength(4);
+    expect(bodies[0].data[3]).toBe("a-long-random-shared-secret-value");
   });
 });

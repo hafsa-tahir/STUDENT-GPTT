@@ -167,8 +167,8 @@ export default function Documents() {
       return;
     }
 
-    if (file.size > 30 * 1024 * 1024) {
-      setError("Document files must be 30 MB or smaller.");
+    if (file.size > Math.floor(2.4 * 1024 * 1024)) {
+      setError("Document files must be 2.4 MB or smaller. Split large PDFs into smaller files.");
       return;
     }
 

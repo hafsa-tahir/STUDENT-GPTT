@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
-import zlib from "node:zlib";
+import { hasReadableDocumentText, UNREADABLE_DOCUMENT_MESSAGE } from "../shared/documentIntegrity";
 import { and, desc, eq } from "drizzle-orm";
 import { documentChunks, documentJobs, documents } from "../drizzle/schema";
 import { ENV } from "./_core/env";
+import { checkRateLimit } from "./security/rateLimit";
+import { isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, reserveProviderRequest, settleProviderUsage, trackProviderUsage } from "./security/providerQuota";
 import { assertOwnedSubject, getDb } from "./db";
 import { storageGetSignedUrl, storagePut, storageRemove } from "./storage";
 import {
@@ -22,7 +24,7 @@ function databaseOrThrow<T>(value: T | null): T {
 }
 
 function textChunks(text: string, size = 1600, overlap = 250) {
-  const clean = text.replace(/\s+/g, " ").trim();
+  const clean = text.replace(/[^\S\n]+/g, " ").trim();
   const chunks: string[] = [];
   for (let start = 0; start < clean.length; start += size - overlap) {
     const chunk = clean.slice(start, start + size).trim();
@@ -33,120 +35,19 @@ function textChunks(text: string, size = 1600, overlap = 250) {
   return chunks;
 }
 
-function createMinimalPdfBuffer(title: string): Buffer {
-  const safeTitle = title.replace(/[()\\]/g, " ").slice(0, 120);
-  const pdf = `%PDF-1.4
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj
-4 0 obj << /Length ${safeTitle.length + 34} >>
-stream
-BT /F1 14 Tf 50 720 Td (${safeTitle}) Tj ET
-endstream
-endobj
-trailer << /Root 1 0 R >>
-%%EOF`;
-  return Buffer.from(pdf, "utf-8");
-}
-
-/**
- * Extracts text from compressed (/FlateDecode) and uncompressed PDF streams
- * using Node's built-in zlib module (zero external dependencies).
- */
-function extractFromPdfStreamsWithZlib(buffer: Buffer): string {
-  const extractedParts: string[] = [];
-
-  const extractOperatorsFromText = (str: string) => {
-    // 1. Standard (text) Tj
-    const tjRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g;
-    let m: RegExpExecArray | null;
-    while ((m = tjRegex.exec(str)) !== null) {
-      const cleaned = decodePdfLiteralString(m[1]);
-      if (cleaned.length > 0) extractedParts.push(cleaned);
-    }
-
-    // 2. Array [(text) -20 (more text)] TJ
-    const tjArrayRegex = /\[([^\]]+)\]\s*TJ/g;
-    while ((m = tjArrayRegex.exec(str)) !== null) {
-      const inner = m[1];
-      const strRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-      let sm: RegExpExecArray | null;
-      const wordParts: string[] = [];
-      while ((sm = strRegex.exec(inner)) !== null) {
-        const cleaned = decodePdfLiteralString(sm[1]);
-        if (cleaned) wordParts.push(cleaned);
-      }
-      if (wordParts.length > 0) {
-        extractedParts.push(wordParts.join(""));
-      }
-    }
-  };
-
-  const rawLatin1 = buffer.toString("latin1");
-  extractOperatorsFromText(rawLatin1);
-
-  // Locate stream ... endstream blocks and inflate compressed streams
-  const streamToken = Buffer.from("stream");
-  const endStreamToken = Buffer.from("endstream");
-  let offset = 0;
-
-  while (offset < buffer.length) {
-    const startIdx = buffer.indexOf(streamToken, offset);
-    if (startIdx === -1) break;
-    let dataStart = startIdx + streamToken.length;
-    if (buffer[dataStart] === 0x0d && buffer[dataStart + 1] === 0x0a) {
-      dataStart += 2;
-    } else if (buffer[dataStart] === 0x0a || buffer[dataStart] === 0x0d) {
-      dataStart += 1;
-    }
-
-    const endIdx = buffer.indexOf(endStreamToken, dataStart);
-    if (endIdx === -1) break;
-
-    const streamSlice = buffer.subarray(dataStart, endIdx);
-    offset = endIdx + endStreamToken.length;
-
-    if (streamSlice.length > 2 && streamSlice.length < 2 * 1024 * 1024) {
-      try {
-        const inflated = zlib.inflateSync(streamSlice);
-        extractOperatorsFromText(inflated.toString("latin1"));
-      } catch {
-        try {
-          const inflatedRaw = zlib.inflateRawSync(streamSlice);
-          extractOperatorsFromText(inflatedRaw.toString("latin1"));
-        } catch {
-          // Not a standard zlib stream
-        }
-      }
-    }
-  }
-
-  return extractedParts.join(" ").replace(/\s+/g, " ").trim();
-}
-
-function decodePdfLiteralString(raw: string): string {
-  return raw
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, " ")
-    .replace(/\\t/g, " ")
-    .replace(/\\\(/g, "(")
-    .replace(/\\\)/g, ")")
-    .replace(/\\\\/g, "\\")
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
-    .trim();
-}
-
 /**
  * Uses AI Vision (Groq Llama-4-Scout Vision & Google Gemini Multimodal)
  * to perform OCR on scanned PDFs and describe images, diagrams, charts, and equations.
  */
 async function extractVisualContentWithAI(options: {
+  userId: number;
+  pageCount: number;
   fileName: string;
   pageImages?: string[];
   pdfBuffer?: Buffer | null;
   hasExistingText: boolean;
 }): Promise<string> {
-  const { fileName, pageImages = [], pdfBuffer, hasExistingText } = options;
+  const { userId, pageCount, fileName, pageImages = [], pdfBuffer, hasExistingText } = options;
   const validImages = pageImages
     .filter(img => typeof img === "string" && img.startsWith("data:image/"))
     .slice(0, 4);
@@ -165,6 +66,30 @@ Transcribe and explain ALL content visible on these pages:
 3. Detailed descriptions of every diagram, chart, figure, circuit, or illustration, including all labels and relationships.
 Output clean, comprehensive academic study text.`;
 
+  // Bound all OCR attempts together and meter every provider call (including failures).
+  const deadline = Date.now() + 45_000;
+  async function meteredFetch(providerKey: string, url: string, init: RequestInit, inputTokens: number, outputBudget: number) {
+    if (Date.now() >= deadline || await isProviderCoolingDown(providerKey)) return null;
+    const estimate = inputTokens + outputBudget;
+    const gate = await checkRateLimit({ policy: "aiTokens", identity: `u:${userId}`, cost: estimate });
+    if (!gate.allowed) return null;
+    const reservation = await reserveProviderRequest(providerKey, estimate);
+    if (!reservation.allowed) return null;
+    const usage = { providerKey, promptTokens: inputTokens, completionTokens: outputBudget };
+    try {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(Math.min(20_000, remaining)) });
+      if (response.status === 429) await markProviderLimited(providerKey, parseRetryAfterSeconds(response.headers.get("retry-after")));
+      return response;
+    } finally {
+      // Multimodal token counts vary; account conservatively using the budget, even on failed calls.
+      if (reservation.reserved) await settleProviderUsage({ ...usage, reservedTokens: reservation.reservedTokens });
+      else await trackProviderUsage(usage);
+    }
+  }
+  const imageTokens = Math.ceil(visionPrompt.length / 4) + Math.max(1, validImages.length) * 2_000;
+
   // 1. Try Groq Vision (meta-llama/llama-4-scout-17b-16e-instruct) when page images are available
   if (validImages.length > 0 && ENV.groqApiKeys.length > 0) {
     for (const key of ENV.groqApiKeys) {
@@ -177,7 +102,7 @@ Output clean, comprehensive academic study text.`;
           });
         }
 
-        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        const res = await meteredFetch("groq:meta-llama/llama-4-scout-17b-16e-instruct", "https://api.groq.com/openai/v1/chat/completions", {
           method: "POST",
           headers: {
             Authorization: `Bearer ${key}`,
@@ -189,13 +114,12 @@ Output clean, comprehensive academic study text.`;
             temperature: 0.2,
             max_tokens: 3500,
           }),
-          signal: AbortSignal.timeout(25000),
-        });
+        }, imageTokens, 3500);
 
-        if (res.ok) {
+        if (res?.ok) {
           const data: any = await res.json();
           const text = data?.choices?.[0]?.message?.content;
-          if (typeof text === "string" && text.trim().length > 20) {
+          if (hasReadableDocumentText(text)) {
             return text.trim();
           }
         }
@@ -237,23 +161,22 @@ Output clean, comprehensive academic study text.`;
           if (parts.length <= 1) continue;
 
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
-          const res = await fetch(url, {
+          const res = await meteredFetch(`gemini:${model}`, url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               contents: [{ parts }],
               generationConfig: { temperature: 0.2, maxOutputTokens: 4096 },
             }),
-            signal: AbortSignal.timeout(28000),
-          });
+          }, validImages.length ? imageTokens : Math.max(1, pageCount) * 2_000, 4096);
 
-          if (res.ok) {
+          if (res?.ok) {
             const data: any = await res.json();
             const text = data?.candidates?.[0]?.content?.parts
               ?.map((p: any) => p?.text || "")
               .join("\n")
               .trim();
-            if (text && text.length > 20) {
+            if (hasReadableDocumentText(text)) {
               return text;
             }
           }
@@ -282,13 +205,20 @@ export interface UploadPrivatePdfInput {
 export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInput) {
   const safeName = sanitizeFileName(file.name);
 
-  const hasBuffer = Boolean(file.buffer && file.buffer.length > 0);
-  if (hasBuffer && file.buffer!.length > MAX_PDF_BYTES) {
-    throw new UploadRejectedError(`Document files must be ${Math.round(MAX_PDF_BYTES / (1024 * 1024))} MB or smaller.`, 413);
+  if (!file.buffer?.length) {
+    throw new UploadRejectedError("The original file is required. Choose a smaller file and re-upload it.", 422);
   }
-  // Validate the REAL file signature (not the extension / client MIME). Only PDFs may be stored as documents.
-  if (hasBuffer && detectFileType(file.buffer) !== "pdf") {
-    throw new UploadRejectedError("Only PDF documents are supported.", 415);
+  const hasBuffer = true;
+  const detectedType = detectFileType(file.buffer);
+  if (file.buffer.length > MAX_PDF_BYTES) {
+    throw new UploadRejectedError(`Document files must be ${Number((MAX_PDF_BYTES / (1024 * 1024)).toFixed(1))} MB or smaller.`, 413);
+  }
+  // Validate the actual signature, not the untrusted extension or client MIME.
+  if (!detectedType) throw new UploadRejectedError("Only PDF, PNG, JPEG and WebP files are supported.", 415);
+  const isPdf = detectedType === "pdf";
+  const storageMime = isPdf ? "application/pdf" : `image/${detectedType}`;
+  if (!isPdf && file.includeImages === false) {
+    throw new UploadRejectedError("Enable vision OCR before uploading an image.", 422);
   }
   // The target subject must belong to the uploader.
   if (file.subjectId) await assertOwnedSubject(userId, file.subjectId);
@@ -309,22 +239,17 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
     }
   }
 
-  // Ensure we always have a valid buffer for storagePut (even when large PDFs were pre-extracted in browser)
-  const bufferToStore =
-    hasBuffer && file.buffer!.subarray(0, 4).equals(Buffer.from("%PDF"))
-      ? file.buffer!
-      : createMinimalPdfBuffer(safeName);
-
-  const reportedByteSize =
-    typeof file.byteSize === "number" && file.byteSize > 0
-      ? file.byteSize
-      : bufferToStore.length;
+  // Never store a generated stand-in instead of the student's original file.
+  const bufferToStore = file.buffer;
+  const reportedByteSize = bufferToStore.length;
+  const extension = isPdf ? "pdf" : detectedType === "jpeg" ? "jpg" : detectedType;
+  const storageName = `${safeName.replace(/\.[^.]+$/, "")}.${extension}`;
 
   const db = databaseOrThrow(await getDb());
   const stored = await storagePut(
-    `private/student-documents/${userId}/${crypto.randomUUID()}-${safeName.endsWith(".pdf") ? safeName : `${safeName}.pdf`}`,
+    `private/student-documents/${userId}/${crypto.randomUUID()}-${storageName}`,
     bufferToStore,
-    "application/pdf"
+    storageMime
   );
 
   const inserted = await db.insert(documents).values({
@@ -332,7 +257,7 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
     subjectId: file.subjectId ?? null,
     storageKey: stored.key,
     originalName: safeName,
-    mimeType: "application/pdf",
+    mimeType: storageMime,
     byteSize: reportedByteSize,
     status: "processing",
   });
@@ -347,14 +272,15 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
   const jobId = Number(job[0].insertId);
 
   try {
-    let content = (file.extractedText || "").trim();
+    const clientText = (file.extractedText || "").trim();
+    let content = hasReadableDocumentText(clientText) ? clientText : "";
     let pageCount: number | null =
       typeof file.pageCount === "number" && file.pageCount > 0
         ? file.pageCount
         : null;
 
     // Strategy 1: Server-side pdfjs-dist with explicit Worker registration for Vercel Serverless
-    if (!content && hasBuffer && file.buffer!.subarray(0, 4).equals(Buffer.from("%PDF"))) {
+    if (isPdf) {
       try {
         const workerPath = "pdfjs-dist/legacy/build/pdf.worker.mjs";
         const pdfWorker = await import(/* @vite-ignore */ workerPath);
@@ -382,7 +308,7 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
             pageCount = pdfDocument.numPages || pageCount;
             const pageTexts: string[] = [];
             let collectedChars = 0;
-            const maxPages = Math.min(pdfDocument.numPages, 80);
+            const maxPages = pdfDocument.numPages;
             for (let i = 1; i <= maxPages; i++) {
               const page = await pdfDocument.getPage(i);
               const textContent = await page.getTextContent();
@@ -393,23 +319,23 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
                 const pageText = `[Page ${i}]\n${pageStrings.join(" ")}`;
                 collectedChars += pageText.length;
                 pageTexts.push(pageText);
-                if (collectedChars > UPLOAD_LIMITS.maxExtractedChars) break;
+                if (collectedChars > UPLOAD_LIMITS.maxExtractedChars) throw new UploadRejectedError("Document text exceeds the extraction limit. Split the PDF into smaller sections.", 413);
               }
             }
             return pageTexts.join("\n\n").trim().slice(0, UPLOAD_LIMITS.maxExtractedChars);
           })(),
           budgetMs,
           "PDF text extraction"
-        ).catch(async error => {
+        ).finally(async () => {
           try { await loadingTask.destroy(); } catch { /* ignore */ }
-          throw error;
         });
         const extracted = extractedWithBudget;
-        if (extracted.length > 10) {
+        if (hasReadableDocumentText(extracted)) {
           content = extracted;
         }
       } catch (pdfjsErr) {
-        console.warn("[PDF.js Extraction Notice]:", pdfjsErr);
+        if (pdfjsErr instanceof UploadRejectedError && pdfjsErr.status === 413) throw pdfjsErr;
+        console.warn("[PDF.js Extraction Notice]:", pdfjsErr instanceof Error ? pdfjsErr.name : "unknown");
       }
     }
 
@@ -420,51 +346,52 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
         const PDFParseClass = pdfModule.PDFParse;
         if (typeof PDFParseClass === "function") {
           const parser = new PDFParseClass({ data: new Uint8Array(file.buffer!) });
-          const result = await parser.getText();
-          await parser.destroy();
-          if (result && typeof result.text === "string" && result.text.trim().length > 10) {
+          const result = await withProcessingBudget<{ text: string; total: number }>(parser.getText(), UPLOAD_LIMITS.parseTimeoutMs, "PDF text extraction")
+            .finally(async () => { try { await parser.destroy(); } catch { /* ignore */ } });
+          if (result && hasReadableDocumentText(result.text)) {
+            if (result.text.length > UPLOAD_LIMITS.maxExtractedChars || result.total > UPLOAD_LIMITS.maxPages) {
+              throw new UploadRejectedError("Document exceeds extraction limits. Split it into smaller sections.", 413);
+            }
             content = result.text.trim();
             pageCount = typeof result.total === "number" ? result.total : pageCount;
           }
         }
       } catch (parseErr) {
-        console.warn("[PDF Parse v2 Notice]:", parseErr);
-      }
-    }
-
-    // Strategy 3: FlateDecode (zlib) compressed & uncompressed PDF stream parser
-    if (!content && hasBuffer && file.buffer!.subarray(0, 4).equals(Buffer.from("%PDF"))) {
-      try {
-        const zlibExtracted = extractFromPdfStreamsWithZlib(file.buffer!);
-        if (zlibExtracted.length > 15) {
-          content = zlibExtracted;
-        }
-      } catch (zlibErr) {
-        console.warn("[PDF Zlib Stream Fallback Warning]:", zlibErr);
+        if (parseErr instanceof UploadRejectedError && parseErr.status === 413) throw parseErr;
+        console.warn("[PDF Parse v2 Notice]:", parseErr instanceof Error ? parseErr.name : "unknown");
       }
     }
 
     // Clean selectable text
     content = (content || "")
       .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, " ")
-      .replace(/\s+/g, " ")
+      .replace(/[^\S\n]+/g, " ")
       .trim();
 
     const includeImages = file.includeImages !== false;
-    const hasPageImages = Array.isArray(file.pageImages) && file.pageImages.length > 0;
+    const originalImageUrl = !isPdf && file.buffer!.length <= UPLOAD_LIMITS.maxPageImageBytes
+      ? `data:${storageMime};base64,${file.buffer!.toString("base64")}`
+      : null;
+    const pageImages = rawPageImages.length ? rawPageImages : originalImageUrl ? [originalImageUrl] : [];
+    const hasPageImages = pageImages.length > 0;
     const alphanumericCount = (content.match(/[a-zA-Z0-9]/g) || []).length;
 
     // Strategy 4: AI Vision OCR & Diagram Analysis (runs when includeImages is enabled OR when selectable text is sparse/scanned)
     if (includeImages && (hasPageImages || alphanumericCount < 80)) {
       try {
+        if (isPdf && alphanumericCount < 80 && (pageCount ?? 1) > 4) {
+          throw new UploadRejectedError("Scanned PDFs longer than 4 pages must be split for reliable OCR.", 422);
+        }
         const visualAnalysis = await extractVisualContentWithAI({
+          userId,
+          pageCount: pageCount ?? 1,
           fileName: safeName,
-          pageImages: file.pageImages,
-          pdfBuffer: hasBuffer ? file.buffer : null,
+          pageImages,
+          pdfBuffer: isPdf ? file.buffer : null,
           hasExistingText: alphanumericCount >= 80,
         });
 
-        if (visualAnalysis && visualAnalysis.trim().length > 15) {
+        if (hasReadableDocumentText(visualAnalysis)) {
           if (alphanumericCount >= 80) {
             content = `${content}\n\n[Visual Diagrams, Figures & Slide Analysis]\n${visualAnalysis.trim()}`;
           } else {
@@ -472,22 +399,17 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
           }
         }
       } catch (visionErr) {
+        if (visionErr instanceof UploadRejectedError) throw visionErr;
         console.warn("[AI Vision OCR Notice]:", visionErr);
       }
     }
 
-    // Final safeguard: never fail with 422 on scanned/image-only files even if offline
-    const finalAlphaCount = (content.match(/[a-zA-Z0-9]/g) || []).length;
-    const hasRawPdfArtifacts =
-      content.startsWith("%PDF-") ||
-      (content.includes("obj <<") && content.includes("endobj"));
-
-    if (!content || finalAlphaCount < 10 || hasRawPdfArtifacts) {
-      const cleanTitle = safeName
-        .replace(/\.(pdf|png|jpe?g|webp)$/i, "")
-        .replace(/[_-]+/g, " ")
-        .trim();
-      content = `Study Document: ${cleanTitle || safeName}. Uploaded visual/scanned lecture material (${pageCount ?? 1} page(s)). Ready for topic synthesis, AI notes, flashcards, and grounded study sessions.`;
+    // Never index PDF internals or fabricated placeholder text as a ready document.
+    if (!hasReadableDocumentText(content)) {
+      throw new UploadRejectedError(UNREADABLE_DOCUMENT_MESSAGE, 422);
+    }
+    if (content.length > UPLOAD_LIMITS.maxExtractedChars) {
+      throw new UploadRejectedError("Document text exceeds the extraction limit. Split the document.", 413);
     }
 
     const chunks = textChunks(content);

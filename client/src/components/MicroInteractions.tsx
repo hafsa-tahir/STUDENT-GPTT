@@ -129,10 +129,9 @@ export function MorphCopyButton({
 export function AiSynthesisLoader({
   title = "Synthesizing with AI…",
   steps = [
-    "Parsing document structure & headings…",
-    "Extracting key definitions & LaTeX formulas…",
-    "Verifying academic accuracy & exam traps…",
-    "Formatting structured studio output…",
+    "Waiting for the AI response…",
+    "This may take a moment…",
+    "Still working on your request…",
   ],
 }: {
   title?: string;
@@ -149,6 +148,7 @@ export function AiSynthesisLoader({
 
   return (
     <motion.div
+      role="status"
       initial={{ opacity: 0, scale: 0.96 }}
       animate={{ opacity: 1, scale: 1 }}
       className="flex flex-col items-center justify-center rounded-[26px] border border-[#724060]/15 bg-white p-8 text-center shadow-[0_14px_38px_rgba(114,64,96,0.08)]"

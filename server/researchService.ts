@@ -1,7 +1,6 @@
 import { and, desc, eq } from "drizzle-orm";
 import { researchBriefs, researchExports, researchSources, topics } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
-import { filterGenuineQuote } from "../shared/quoteFilter";
 import { assertOwnedSubject, getDb } from "./db";
 import { searchCommunityPerspectives } from "./serpapiService";
 import { storageGetSignedUrl, storagePut } from "./storage";
@@ -22,7 +21,7 @@ type ExportInput = { title: string; researchQuestion: string; overview: string |
 
 export function createResearchMarkdown(input: ExportInput) {
   const board = (input.boardContent && typeof input.boardContent === "object" ? input.boardContent : {}) as Record<string, unknown>;
-  const quote = filterGenuineQuote(board.quote);
+  const quote = null as { text: string; author: string; context?: string } | null;
   const section = (heading: string, values: string[]) => values.length ? ["", `## ${heading}`, ...values.map(value => `- ${value}`)] : [];
   
   const objectivesRaw = Array.isArray(board.objectives) ? board.objectives : [];
@@ -145,9 +144,9 @@ const RESEARCH_SYSTEM_PROMPT = `You are an academic research assistant helping s
 ACCURACY RULES (these override everything else):
 - Never invent facts, dates, names, numbers, institutions, or quotations. If you are not confident about a detail, leave it out or say it is uncertain.
 - Only name people and organizations that are genuinely associated with this specific topic. Do not name technology companies, universities, or labs unless they actually work on it.
-- NEVER fabricate a generic boilerplate list of premier universities (such as MIT, Stanford, Oxford, Cambridge) or tech giants (Google, IBM, Microsoft) unless this exact topic is fundamentally and provably researched by them. If the topic is unverified, ambiguous, or not found in major academic indexes, state that explicitly and do not invent affiliations.
+- NEVER fabricate a generic boilerplate list of premier universities (such as MIT, Stanford, Oxford, Cambridge) or tech giants (Google, IBM, Microsoft) unless this exact topic is fundamentally and provably researched by them. If evidence is unavailable, say that you cannot verify affiliations; do not claim to have searched academic indexes.
 - No generic filler. Every sentence must say something specific to the topic.
-- If source notes are provided, prefer them over your own memory and stay within what they support. Never claim a source says something it does not.
+- Source notes have not been independently verified. Use them with attribution; do not claim any web search or database verification that did not occur. Omit named institutions, precise historical milestones, current discoveries, or quotations unless explicitly supported by supplied source notes. Otherwise describe the general concept and say what needs verification. Set quote to null; never invent citations.
 - Write for a motivated student: precise, clear, no hype.
 
 FIRST, decide what kind of thing the topic is and set "topicType". Then adapt every section to that type:
@@ -317,11 +316,7 @@ ${sourceNotes}
 Write the structured conceptual foundations, research methodology, and mastery roadmap for "${title}".
 Return ONLY a valid JSON object with these exact keys:
 {
-  "quote": {
-    "text": "A genuine, famous quote by a pioneering scientist or scholar about ${title}",
-    "author": "Full name of the scientist/scholar",
-    "context": "Their credentials and historical context"
-  },
+  "quote": null,
   "keyConcepts": [
     { "name": "Core Concept 1 of ${title}", "explanation": "Detailed 3-sentence technical explanation with governing principles." },
     { "name": "Core Concept 2 of ${title}", "explanation": "Detailed 3-sentence technical explanation with governing principles." },
@@ -434,7 +429,7 @@ Return ONLY a valid JSON object with these exact keys:
     }
 
     // Clean quote: only keep if genuine and attributed (never keep "No established quote found" / "Unknown")
-    const cleanQuote = filterGenuineQuote(parsed.quote);
+    const cleanQuote = null;
 
     // Clean limitations: 1-3 items to double-check
     const cleanLimitations = Array.isArray(parsed.limitations)
@@ -456,7 +451,7 @@ Return ONLY a valid JSON object with these exact keys:
                              (parsed.overview || "").toLowerCase().includes("speculative linguistic");
         const hasGenericDump = /(MIT|Stanford|Oxford|Cambridge).*?(Google|IBM|Microsoft)/i.test(raw);
         if (isUnverified && hasGenericDump) {
-          return `Because "${title}" does not appear in standard academic literature or peer-reviewed databases, there are no verified research groups, academic departments, or industrial laboratories dedicated to this subject. Any claims of formal institutional programs are unverified.`;
+          return `Specific institutional affiliations for "${title}" have not been verified. Consult primary sources before citing them.`;
         }
         return raw;
       })(),

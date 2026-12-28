@@ -163,19 +163,19 @@ export function SubjectActivityModal({
           <div className="mt-5 flex flex-wrap items-center gap-2 sm:gap-3 text-[12px] font-medium text-white/95">
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-black/15 px-3 py-1.5 backdrop-blur-sm">
               <Clock className="h-3.5 w-3.5" />
-              <strong className="font-bold">{formattedStudyTime}</strong> focused study
+              <strong className="font-bold">{isLoading || activitiesQuery.isError ? "—" : formattedStudyTime}</strong> focused study
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-black/15 px-3 py-1.5 backdrop-blur-sm">
               <NotebookPen className="h-3.5 w-3.5" />
-              <strong className="font-bold">{(data?.notes.length ?? 0) + (data?.revisions.length ?? 0)}</strong> notes & guides
+              <strong className="font-bold">{isLoading || activitiesQuery.isError ? "—" : (data?.notes.length ?? 0) + (data?.revisions.length ?? 0)}</strong> notes & guides
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-black/15 px-3 py-1.5 backdrop-blur-sm">
               <Zap className="h-3.5 w-3.5" />
-              <strong className="font-bold">{data?.quizzes.length ?? 0}</strong> quizzes
+              <strong className="font-bold">{isLoading || activitiesQuery.isError ? "—" : data?.quizzes.length ?? 0}</strong> quizzes
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-xl bg-black/15 px-3 py-1.5 backdrop-blur-sm">
               <Compass className="h-3.5 w-3.5" />
-              <strong className="font-bold">{data?.research.length ?? 0}</strong> research papers
+              <strong className="font-bold">{isLoading || activitiesQuery.isError ? "—" : data?.research.length ?? 0}</strong> research papers
             </span>
           </div>
         </div>
@@ -330,7 +330,9 @@ export function SubjectActivityModal({
 
         {/* Scrollable Content Body */}
         <div className="flex-1 overflow-y-auto p-6">
-          {isLoading ? (
+          {activitiesQuery.isError ? (
+            <div role="alert" className="p-4 text-[#724060]">Could not load subject data. <button className="underline" onClick={() => activitiesQuery.refetch()}>Retry</button></div>
+          ) : isLoading ? (
             <div className="space-y-3">
               {Array.from({ length: 4 }).map((_, i) => (
                 <div key={i} className="h-16 animate-pulse rounded-2xl bg-[#FDF3F3]" />

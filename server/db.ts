@@ -259,19 +259,16 @@ export async function deleteTopic(userId: number, topicId: number) {
 
 export async function getDashboardData(userId: number) {
   const defaultProfile = { id: 1, userId, preferredName: "Student", studyLevel: "University", primaryExamGoal: null, timezone: "UTC", createdAt: new Date(), updatedAt: new Date() };
-  const db = await getDb();
-  if (!db) {
-    return { profile: defaultProfile, subjects: [], todayItems: [], upcomingPlans: [], activity: [], recentSessions: [], sessionMinutesToday: 0 };
-  }
+  const db = requireDb(await getDb());
   const now = new Date(); const start = new Date(now); start.setHours(0, 0, 0, 0); const end = new Date(now); end.setHours(23, 59, 59, 999); const nextMonth = new Date(now); nextMonth.setDate(nextMonth.getDate() + 30);
   try {
     const [profile, subjectRows, todayItems, upcomingPlans, activity, recentSessions] = await Promise.all([
-      withTimeout(ensureProfile(userId).catch(() => defaultProfile), 3000, defaultProfile),
-      withTimeout(db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(desc(subjects.updatedAt)).catch(() => []), 3000, []),
-      withTimeout(db.select({ id: studyPlanItems.id, title: studyPlanItems.title, scheduledFor: studyPlanItems.scheduledFor, estimatedMinutes: studyPlanItems.estimatedMinutes, completedAt: studyPlanItems.completedAt, planTitle: studyPlans.title }).from(studyPlanItems).innerJoin(studyPlans, eq(studyPlanItems.planId, studyPlans.id)).where(and(eq(studyPlanItems.userId, userId), gte(studyPlanItems.scheduledFor, start), lte(studyPlanItems.scheduledFor, end))).orderBy(asc(studyPlanItems.scheduledFor)).catch(() => []), 3000, []),
-      withTimeout(db.select().from(studyPlans).where(and(eq(studyPlans.userId, userId), gte(studyPlans.examDate, now), lte(studyPlans.examDate, nextMonth))).orderBy(asc(studyPlans.examDate)).limit(5).catch(() => []), 3000, []),
-      withTimeout(db.select().from(progressEvents).where(eq(progressEvents.userId, userId)).orderBy(desc(progressEvents.createdAt)).limit(6).catch(() => []), 3000, []),
-      withTimeout(db.select().from(studySessions).where(eq(studySessions.userId, userId)).orderBy(desc(studySessions.startedAt)).limit(100).catch(() => []), 3000, []),
+      ensureProfile(userId),
+      db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(desc(subjects.updatedAt)),
+      db.select({ id: studyPlanItems.id, title: studyPlanItems.title, scheduledFor: studyPlanItems.scheduledFor, estimatedMinutes: studyPlanItems.estimatedMinutes, completedAt: studyPlanItems.completedAt, planTitle: studyPlans.title }).from(studyPlanItems).innerJoin(studyPlans, eq(studyPlanItems.planId, studyPlans.id)).where(and(eq(studyPlanItems.userId, userId), gte(studyPlanItems.scheduledFor, start), lte(studyPlanItems.scheduledFor, end))).orderBy(asc(studyPlanItems.scheduledFor)),
+      db.select().from(studyPlans).where(and(eq(studyPlans.userId, userId), gte(studyPlans.examDate, now), lte(studyPlans.examDate, nextMonth))).orderBy(asc(studyPlans.examDate)).limit(5),
+      db.select().from(progressEvents).where(eq(progressEvents.userId, userId)).orderBy(desc(progressEvents.createdAt)).limit(6),
+      db.select().from(studySessions).where(eq(studySessions.userId, userId)).orderBy(desc(studySessions.startedAt)).limit(100),
     ]);
     const sessionMinutesToday = (recentSessions || []).filter(session => session && session.startedAt && new Date(session.startedAt) >= start && new Date(session.startedAt) <= end).reduce((total, session) => total + (session.minutesStudied || 0), 0);
     return {
@@ -285,7 +282,7 @@ export async function getDashboardData(userId: number) {
     };
   } catch (err) {
     console.error("[DashboardData Error]", err);
-    return { profile: defaultProfile, subjects: [], todayItems: [], upcomingPlans: [], activity: [], recentSessions: [], sessionMinutesToday: 0 };
+    throw new Error("Dashboard data could not be loaded. Please try again.");
   }
 }
 

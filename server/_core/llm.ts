@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ENV } from "./env";
@@ -77,6 +78,9 @@ export type InvokeParams = {
   temperature?: number;
   thinking?: Record<string, unknown>;
   reasoning?: Record<string, unknown>;
+  // Validate machine-readable output before accepting or caching this provider's answer.
+  acceptJson?: (value: unknown) => boolean;
+  validationKey?: string;
 };
 
 export type ToolCall = {
@@ -597,12 +601,17 @@ export function getLLMUsageStats() {
   return Array.from(llmUsageTally.entries()).map(([name, v]) => ({ name, ...v, totalTokens: v.promptTokens + v.completionTokens }));
 }
 
-function getCacheKey(messages: unknown, schemaName?: string): string {
+function getCacheKey(payload: unknown, model?: string, validationKey?: string): string {
+  const userId = currentUserId();
+  if (!userId) return ""; // no unauthenticated/global response cache
   try {
-    return `${schemaName || "raw"}::${JSON.stringify(messages)}`;
-  } catch {
-    return "";
-  }
+    return createHash("sha256").update(JSON.stringify({ userId, payload, model, validationKey })).digest("hex");
+  } catch { return ""; }
+}
+
+function validStructuredOutput(value: unknown, accept?: (value: unknown) => boolean): boolean {
+  return value !== null && typeof value === "object" && Object.keys(value).length > 0
+    && (!accept || accept(value));
 }
 
 function getCachedLLMResult(key: string): InvokeResult | null {
@@ -618,7 +627,7 @@ function getCachedLLMResult(key: string): InvokeResult | null {
 
 function setCachedLLMResult(key: string, result: InvokeResult): void {
   if (!key) return;
-  if (llmResponseCache.size > 250) {
+  if (llmResponseCache.size >= 250) {
     const oldestKey = llmResponseCache.keys().next().value;
     if (oldestKey) llmResponseCache.delete(oldestKey);
   }
@@ -632,9 +641,10 @@ async function callGradioZeroGpuSpace(
   rawUrl: string,
   messages: unknown,
   maxTokens: number,
-  temperature: number
+  temperature: number,
+  deadline: number
 ): Promise<InvokeResult | null> {
-  if (Date.now() < zeroGpuQuotaExhaustedUntil || (await isProviderCoolingDown("hf-zerogpu"))) {
+  if (Date.now() >= deadline || Date.now() < zeroGpuQuotaExhaustedUntil || (await isProviderCoolingDown("hf-zerogpu"))) {
     return null;
   }
   const baseUrl = rawUrl.replace(/\/v1\/chat\/completions$/, "").replace(/\/$/, "");
@@ -658,7 +668,7 @@ async function callGradioZeroGpuSpace(
           ? [JSON.stringify(messages), maxTokens, temperature, process.env.HF_SPACE_API_SECRET]
           : [JSON.stringify(messages), maxTokens, temperature],
       }),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(8000, deadline - Date.now()))),
     });
     if (!postResp.ok) {
       zeroGpuQuotaExhaustedUntil = Date.now() + 15 * 60 * 1000;
@@ -669,7 +679,7 @@ async function callGradioZeroGpuSpace(
 
     const streamResp = await fetch(`${baseUrl}${prefix}/${postJson.event_id}`, {
       headers: activeToken ? { authorization: `Bearer ${activeToken}` } : undefined,
-      signal: AbortSignal.timeout(65000),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(32_000, deadline - Date.now()))),
     });
     if (!streamResp.ok) return null;
     const sseText = await streamResp.text();
@@ -686,7 +696,6 @@ async function callGradioZeroGpuSpace(
         const replyText = Array.isArray(dataArr) && typeof dataArr[0] === "string" ? dataArr[0] : "";
         if (replyText) {
           console.log(`[Custom ZeroGPU Model] Answered via ${baseUrl} (${replyText.length} chars)`);
-          await trackProviderUsage({ providerKey: "hf-zerogpu", promptTokens: 0, completionTokens: 0 });
           return {
             id: `hf-zerogpu-${Date.now()}`,
             created: Math.floor(Date.now() / 1000),
@@ -703,7 +712,7 @@ async function callGradioZeroGpuSpace(
       }
     }
   } catch (err) {
-    console.warn(`[Custom ZeroGPU Model] Unreachable or timed out: ${(err as Error).message}`);
+    console.warn("[Custom ZeroGPU Model] Unreachable or timed out");
     zeroGpuQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
   }
   return null;
@@ -775,15 +784,8 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
         normalizedResponseFormat.type === "json_schema")
   );
 
-  const schemaName =
-    normalizedResponseFormat && "json_schema" in normalizedResponseFormat
-      ? normalizedResponseFormat.json_schema?.name
-      : isStructuredJson
-        ? "json_object"
-        : "text";
-
-  // Step 1: Instant Cache Check (0 tokens, 0 API requests used for repeated prompts)
-  const cacheKey = getCacheKey(payload.messages, schemaName);
+  // Include the complete request, model, validation contract and current owner.
+  const cacheKey = params.acceptJson && !params.validationKey ? "" : getCacheKey(payload, model, params.validationKey);
   const cachedHit = getCachedLLMResult(cacheKey);
   if (cachedHit) {
     return cachedHit;
@@ -797,9 +799,10 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   const cooling: ProviderCandidate[] = [];
   for (const c of allCandidates) ((await isProviderCoolingDown(providerKeyFor(c))) ? cooling : available).push(c);
   const candidates = [...available, ...cooling];
-  let lastError = "LLM invoke failed";
+  const deadline = Date.now() + 100_000;
 
   for (const candidate of candidates) {
+    if (Date.now() >= deadline) break;
     const requestPayload: Record<string, unknown> = {
       ...payload,
       model: candidate.model,
@@ -826,41 +829,43 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     }
 
     try {
-      if (candidate.url.includes(".hf.space")) {
+      const hf = candidate.url.includes(".hf.space");
+      if (hf && !process.env.HF_SPACE_API_SECRET?.trim()) continue;
+      const quotaKey = hf ? "hf-zerogpu" : providerKeyFor(candidate);
+      const estimate = estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800);
+      const reservation = await reserveProviderRequest(quotaKey, estimate);
+      if (!reservation.allowed) continue;
+
+      if (hf) {
         const gradioData = await withCustomGpuLock(() =>
           callGradioZeroGpuSpace(
-            candidate.url,
-            requestPayload.messages,
+            candidate.url, requestPayload.messages,
             typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 1400,
-            typeof requestPayload.temperature === "number" ? requestPayload.temperature : 0.3
+            typeof requestPayload.temperature === "number" ? requestPayload.temperature : 0.3,
+            deadline
           )
         );
-        if (gradioData && gradioData.choices?.[0]?.message) {
-          if (isStructuredJson) {
-            const rawStr = typeof gradioData.choices[0].message.content === "string" ? gradioData.choices[0].message.content : "";
-            const parsedCheck = safeParseJSON<Record<string, unknown>>(rawStr, {});
-            if (parsedCheck && typeof parsedCheck === "object" && Object.keys(parsedCheck).length > 0) {
-              gradioData.choices[0].message.content = JSON.stringify(parsedCheck);
-              setCachedLLMResult(cacheKey, gradioData);
-              return gradioData;
-            }
-          } else {
-            setCachedLLMResult(cacheKey, gradioData);
-            return gradioData;
-          }
-        }
-        continue;
-      }
-
-      // Quota ENFORCEMENT before the external call: a provider at its configured daily cap is skipped without any request.
-      const reservation = await reserveProviderRequest(
-        providerKeyFor(candidate),
-        estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 0)
-      );
-      if (!reservation.allowed) {
-        lastError = `[${candidate.name}] skipped: daily provider quota reached (${reservation.reason})`;
-        console.warn(`Provider ${candidate.name} skipped: daily quota reached (${reservation.reason}); trying next candidate...`);
-        continue;
+        if (!gradioData?.choices?.[0]?.message) continue;
+        const raw = gradioData.choices[0].message.content;
+        const completion = typeof raw === "string" ? Math.ceil(raw.length / 4) : 0;
+        const prompt = estimateRequestTokens(requestPayload.messages, 0);
+        const userId = currentUserId();
+        await Promise.race([
+          Promise.all([
+            reservation.reserved
+              ? settleProviderUsage({ providerKey: quotaKey, reservedTokens: reservation.reservedTokens, promptTokens: prompt, completionTokens: completion })
+              : trackProviderUsage({ providerKey: quotaKey, promptTokens: prompt, completionTokens: completion }),
+            userId ? chargeUsage({ policy: "aiTokens", identity: `u:${userId}`, amount: prompt + completion }) : Promise.resolve(),
+          ]),
+          new Promise(resolve => setTimeout(resolve, 3000)),
+        ]);
+        if (isStructuredJson) {
+          const parsed = safeParseJSON<unknown>(typeof raw === "string" ? raw : "", {});
+          if (!validStructuredOutput(parsed, params.acceptJson)) continue;
+          gradioData.choices[0].message.content = JSON.stringify(parsed);
+        } else if (typeof raw !== "string" || !raw.trim()) continue;
+        setCachedLLMResult(cacheKey, gradioData);
+        return gradioData;
       }
 
       const doFetch = () =>
@@ -873,8 +878,9 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
               authorization: `Bearer ${candidate.key}`,
             },
             body: JSON.stringify(requestPayload),
+            signal: AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now()))),
           },
-          !candidate.model.includes("StudentGPT")
+          false
         );
 
       const response = candidate.model.includes("StudentGPT")
@@ -894,250 +900,32 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
           if (isStructuredJson) {
             const rawStr = typeof data.choices[0].message.content === "string" ? data.choices[0].message.content : "";
             const parsedCheck = safeParseJSON<Record<string, unknown>>(rawStr, {});
-            if (!parsedCheck || (typeof parsedCheck === "object" && Object.keys(parsedCheck).length === 0)) {
+            if (!validStructuredOutput(parsedCheck, params.acceptJson)) {
               console.warn(`Provider ${candidate.name} returned unparseable or empty JSON; trying next candidate...`);
               continue;
             }
             data.choices[0].message.content = JSON.stringify(parsedCheck);
           }
+          if (!isStructuredJson && typeof data.choices[0].message.content === "string" && !data.choices[0].message.content.trim() && !data.choices[0].message.tool_calls?.length) continue;
           setCachedLLMResult(cacheKey, data);
           return data;
         }
         console.warn(`Provider ${candidate.name} returned response without valid choices array.`);
       }
 
-      const errorText = await response.text();
       if (response.status === 429) {
         await markProviderLimited(providerKeyFor(candidate), parseRetryAfterSeconds(response.headers.get("retry-after")));
       }
-      lastError = `[${candidate.name}] failed: ${response.status} ${response.statusText} – ${errorText}`;
       console.warn(`Provider ${candidate.name} failed with ${response.status}; trying next provider candidate...`);
     } catch (err) {
       if (candidate.model.includes("StudentGPT")) {
         deadCustomUrl = candidate.url;
       }
-      lastError = `[${candidate.name}] error: ${(err as Error).message}`;
       console.warn(`Provider ${candidate.name} encountered error; trying next candidate...`);
     }
   }
 
-  console.warn(`All LLM providers failed (${lastError}); generating synthetic fallback response.`);
-  return buildFallbackResult(params);
-}
-
-function buildFallbackResult(params: InvokeParams): InvokeResult {
-  const jsonSchemaName = params.response_format?.type === "json_schema" ? params.response_format.json_schema?.name : (params.responseFormat?.type === "json_schema" ? params.responseFormat.json_schema?.name : "");
-
-  const lastUserMsg = params.messages.filter(m => m.role === "user").pop();
-  const rawText = typeof lastUserMsg?.content === "string" ? lastUserMsg.content : "";
-
-  const isStudyNotes =
-    jsonSchemaName === "study_notes" ||
-    rawText.toLowerCase().includes("study notes") ||
-    rawText.toLowerCase().includes("study_notes") ||
-    params.messages.some(m => typeof m.content === "string" && (m.content.includes("study notes") || m.content.includes("study_notes")));
-
-  const isRevisionGuide =
-    jsonSchemaName === "revision_guide" ||
-    rawText.toLowerCase().includes("revision guide") ||
-    rawText.toLowerCase().includes("revision_guide") ||
-    params.messages.some(m => typeof m.content === "string" && (m.content.includes("revision guide") || m.content.includes("revision_guide")));
-
-  // Extract clean document title
-  let docTitle = "Study Material";
-  const bookMatch = rawText.match(/Document (?:Name|Title):\s*([^\n\()]+)/i) || rawText.match(/Book:\s*([^\n]+)/i) || rawText.match(/Document:\s*([^\n]+)/i) || rawText.match(/Topic:\s*([^\n]+)/i);
-  if (bookMatch && bookMatch[1]) {
-    docTitle = bookMatch[1].trim().replace(/\.[^/.]+$/, "");
-  }
-
-  let scopeLabel = "";
-  const scopeMatch = rawText.match(/Requested [^:]+:\s*([^\n]+)/i);
-  if (scopeMatch && scopeMatch[1]) {
-    scopeLabel = scopeMatch[1].trim();
-  }
-
-  function cleanString(str: string) {
-    return str.split(".")[0].split("\n")[0].replace(/['"]/g, "").trim() || "Study Scope";
-  }
-
-  const cleanDoc = cleanString(docTitle);
-  const topicName = cleanDoc !== "Study Scope" ? cleanDoc : "Comprehensive Study Material";
-
-  // Extract actual extracted text sentences from the PDF body in the prompt
-  const sentences: string[] = [];
-  const bodyIndex = rawText.indexOf("DOCUMENT CONTENT");
-  const bodyStart = bodyIndex !== -1
-    ? rawText.slice(bodyIndex + 16)
-    : (rawText.indexOf("Book:") !== -1 ? rawText.slice(rawText.indexOf("Book:")) : rawText);
-  const cleanedBody = bodyStart
-    .replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "")
-    .replace(/\b\d+\s*of\s*\d+\b/gi, "");
-
-  const rawLines = cleanedBody.split("\n").map(l => l.trim()).filter(l => {
-    if (l.length < 3) return false;
-    if (
-      l.startsWith("Book:") ||
-      l.startsWith("Document Name:") ||
-      l.startsWith("Requested") ||
-      l.startsWith("Create") ||
-      l.startsWith("Include") ||
-      l.toUpperCase().includes("DOCUMENT CONTENT") ||
-      l.toUpperCase().includes("FULL DOCUMENT") ||
-      l.startsWith("STUDENT QUESTION:")
-    ) return false;
-    if (/^\d+$/.test(l)) return false;
-    return true;
-  });
-
-  for (const line of rawLines) {
-    const parts = line.split(/(?<=[.!?])\s+/).map(p => p.trim()).filter(p => p.length >= 3);
-    if (parts.length > 0) sentences.push(...parts);
-    else sentences.push(line);
-  }
-
-  const realSentences = Array.from(new Set(sentences)).filter(s => !s.includes("--") && !/\b\d+\s*of\s*\d+\b/i.test(s));
-
-  function getBullets(start: number, count: number, fallbackPrefix: string) {
-    const subset = realSentences.slice(start, start + count);
-    if (subset.length > 0) {
-      return subset;
-    }
-    return [
-      `${fallbackPrefix}: Core principles and baseline concepts of ${topicName}`,
-      `${fallbackPrefix}: Primary structural analysis and technical operational details`,
-      `${fallbackPrefix}: Practical applications and summary insights`
-    ];
-  }
-
-  const overviewText = realSentences.length > 0
-    ? `Comprehensive study notes for ${topicName}. ${realSentences[0]}`
-    : `Comprehensive study notes covering core concepts, primary mechanisms, and practical applications for ${topicName}.`;
-
-  let fallbackText = "";
-
-  if (isStudyNotes) {
-    // Extract authentic parts/headings from the document body in the prompt
-    const headingRegex = /(?:^|\n|\.\s+|\|\s+|\b)((?:P\s*A\s*R\s*T|Part|Chapter|CHAPTER|Section|SECTION)\s*\d+[:·\-–\.]?\s*[^\n\.\(\)]+|Summary and Quick Reference|Key [tT]ake-aways|Common mistakes to avoid|Problem\s+\d+[:·\-–]?\s*[^\n\.\(\)]+)/gi;
-    const matches = [...cleanedBody.matchAll(headingRegex)];
-    const extractedSections: Array<{ heading: string; explanation: string; bullets: string[] }> = [];
-
-    if (matches.length >= 2) {
-      for (let i = 0; i < matches.length; i++) {
-        let rawHeading = matches[i][1].trim().replace(/^[\.\s|]+/, "");
-        rawHeading = rawHeading.replace(/\s+/g, " ");
-        if (rawHeading.length > 70) rawHeading = rawHeading.slice(0, 65) + "…";
-
-        const startIndex = matches[i].index! + matches[i][0].indexOf(matches[i][1]) + matches[i][1].length;
-        const endIndex = i + 1 < matches.length ? matches[i + 1].index! : cleanedBody.length;
-        const sectionBody = cleanedBody.slice(startIndex, endIndex).trim().replace(/\s+/g, " ");
-
-        const sentencesInBody = sectionBody
-          .split(/(?<=[.!?])\s+/)
-          .map(s => s.trim())
-          .filter(s => s.length > 15 && !s.includes("Student Notes") && !/^\d+$/.test(s));
-
-        if (sentencesInBody.length > 0) {
-          extractedSections.push({
-            heading: rawHeading,
-            explanation: sentencesInBody[0].slice(0, 350),
-            bullets: (sentencesInBody.slice(1, 8).length ? sentencesInBody.slice(1, 8) : [sentencesInBody[0]]).map(b => b.slice(0, 280))
-          });
-        }
-      }
-    }
-
-    if (extractedSections.length < 3) {
-      const paragraphs = cleanedBody.split(/\n\s*\n/).map(p => p.trim()).filter(p => p.length > 40);
-      for (let i = 0; i < Math.min(paragraphs.length, 6); i++) {
-        const p = paragraphs[i].replace(/\s+/g, " ");
-        const sentencesInP = p.split(/(?<=[.!?])\s+/).filter(s => s.length > 15);
-        extractedSections.push({
-          heading: `${i + 1}. ${sentencesInP[0]?.slice(0, 50) || `Topic ${i + 1}`}…`,
-          explanation: sentencesInP[0] || p.slice(0, 200),
-          bullets: (sentencesInP.slice(1, 6).length ? sentencesInP.slice(1, 6) : [p.slice(0, 200)]).map(b => b.slice(0, 250))
-        });
-      }
-    }
-
-    fallbackText = JSON.stringify({
-      overview: overviewText,
-      sections: extractedSections.length >= 2 ? extractedSections : [
-        {
-          heading: `1. Foundations of ${topicName}`,
-          explanation: realSentences[0] || `Core definitions and principles extracted from ${topicName}.`,
-          bullets: realSentences.slice(1, 5).length ? realSentences.slice(1, 5) : [`Key theoretical mechanism for ${topicName}`]
-        },
-        {
-          heading: `2. Analysis & Technical Mechanics`,
-          explanation: realSentences[5] || `Detailed mechanisms and mathematical formulations.`,
-          bullets: realSentences.slice(6, 10).length ? realSentences.slice(6, 10) : [`Analytical breakdown of ${topicName}`]
-        }
-      ],
-      revisionReminders: [
-        realSentences[2] || `Review key terms and core definitions for ${topicName}`,
-        realSentences[5] || `Test active recall on primary structural sections`,
-        realSentences[8] || `Summarize central concepts in your own words`
-      ]
-    });
-  } else if (jsonSchemaName === "revision_guide") {
-    fallbackText = JSON.stringify({
-      oneLineSummary: realSentences[0] || `High-yield synthesis of ${topicName} covering core definitions, principles, and key takeaways.`,
-      overview: `High-yield comprehensive revision guide for ${topicName}. ${realSentences.slice(0, 3).join(" ") || "Structured for active recall and concept mastery."}`,
-      keyDefinitions: realSentences.slice(0, 4).map((s, idx) => ({
-        term: `${topicName} — Concept ${idx + 1}`,
-        definition: s,
-        memoryTip: `Focus on the core mechanism described in ${topicName}.`
-      })),
-      formulaBank: [],
-      blocks: [
-        {
-          title: `Block 1: Foundational Principles of ${topicName}`,
-          focus: realSentences[1] || `Master fundamental terminology and baseline models in ${topicName}`,
-          coreSummary: realSentences.slice(0, 3).join(" ") || `${topicName} establishes foundational concepts governed by formal theoretical relations.`,
-          keyFormula: "",
-          keyTakeaways: getBullets(0, 4, topicName),
-          commonMistakes: [
-            `Review all definitions and boundary conditions directly from ${topicName}.`
-          ],
-          mnemonic: `Connect each definition in ${topicName} to its practical application.`
-        },
-        {
-          title: `Block 2: Core Mechanisms & Analysis in ${topicName}`,
-          focus: realSentences[4] || `Analyze primary workflows and operational rules`,
-          coreSummary: realSentences.slice(3, 6).join(" ") || `Detailed breakdown of the primary mechanisms and analytical methods in ${topicName}.`,
-          keyFormula: "",
-          keyTakeaways: getBullets(4, 4, topicName),
-          commonMistakes: [
-            `Avoid skipping intermediate steps when analyzing problems in ${topicName}.`
-          ],
-          mnemonic: `Verify every step against the core principles of ${topicName}.`
-        }
-      ],
-      selfCheck: [
-        `Can I define the primary concepts of ${topicName} from memory?`,
-        `Can I explain the main mechanisms and workflows covered in ${topicName}?`,
-        `Can I summarize the key takeaways of ${topicName} in my own words?`
-      ]
-    });
-  } else {
-    fallbackText = `### Academic Overview & Guidance\n\nStudentGPT study guide for **${topicName}**.\n\n${realSentences[0] || ""}\n\n### Core Source Concepts\n\n1. ${realSentences[1] || "Understand primary definitions and domain principles."}\n2. ${realSentences[2] || "Analyze operational boundaries and system limits."}\n3. ${realSentences[3] || "Practice explaining key ideas in your own words."}`;
-  }
-
-  return {
-    id: `fallback-${Date.now()}`,
-    created: Math.floor(Date.now() / 1000),
-    model: "studentgpt-fallback-engine",
-    choices: [
-      {
-        index: 0,
-        message: {
-          role: "assistant",
-          content: fallbackText,
-        },
-        finish_reason: "stop",
-      },
-    ],
-  };
+  throw new Error("The AI providers are currently unavailable or returned invalid output. Please try again shortly.");
 }
 
 export async function streamLLM(params: InvokeParams): Promise<Response> {
@@ -1152,9 +940,11 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
   if (normalizedToolChoice) payload.tool_choice = normalizedToolChoice;
 
   const candidates = getProviderCandidates(params.model);
-  let lastError = "LLM stream failed";
+  const deadline = Date.now() + 90_000;
 
   for (const candidate of candidates) {
+    if (Date.now() >= deadline) break;
+    if (candidate.url.includes(".hf.space")) continue; // Gradio is not an OpenAI SSE endpoint.
     payload.model = candidate.model;
     try {
       const streamReservation = await reserveProviderRequest(
@@ -1162,7 +952,6 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
         estimateRequestTokens(payload.messages, typeof payload.max_tokens === "number" ? payload.max_tokens : 800)
       );
       if (!streamReservation.allowed) {
-        lastError = `[${candidate.name}] skipped: daily provider quota reached (${streamReservation.reason})`;
         continue;
       }
       const response = await fetchWithBackoff(
@@ -1174,50 +963,22 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
             authorization: `Bearer ${candidate.key}`,
           },
           body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now()))),
         },
-        true
+        false
       );
       if (response.ok) return response;
 
-      const errorText = await response.text();
-      lastError = `[${candidate.name}] stream failed: ${response.status} ${response.statusText} – ${errorText}`;
+      if (response.status === 429) await markProviderLimited(providerKeyFor(candidate), parseRetryAfterSeconds(response.headers.get("retry-after")));
       console.warn(`Stream provider ${candidate.name} failed with ${response.status}; trying next provider candidate...`);
     } catch (err) {
-      lastError = `[${candidate.name}] stream error: ${(err as Error).message}`;
       console.warn(`Stream provider ${candidate.name} error; trying next candidate...`);
     }
   }
 
-  console.warn(`All stream providers failed (${lastError}); serving fallback stream response.`);
-  const fallback = buildFallbackResult(params);
-  const textContent = typeof fallback.choices[0].message.content === "string" 
-    ? fallback.choices[0].message.content 
-    : JSON.stringify(fallback.choices[0].message.content);
-
-  const encoder = new TextEncoder();
-  const chunks = [
-    `data: ${JSON.stringify({ id: fallback.id, object: "chat.completion.chunk", created: fallback.created, model: fallback.model, choices: [{ index: 0, delta: { role: "assistant", content: textContent }, finish_reason: null }] })}\n\n`,
-    `data: ${JSON.stringify({ id: fallback.id, object: "chat.completion.chunk", created: fallback.created, model: fallback.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
-    `data: [DONE]\n\n`
-  ];
-
-  const stream = new ReadableStream({
-    start(controller) {
-      for (const chunk of chunks) {
-        controller.enqueue(encoder.encode(chunk));
-      }
-      controller.close();
-    }
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      "Connection": "keep-alive"
-    }
-  });
+  throw new Error("The AI response stream is temporarily unavailable. Please try again shortly.");
 }
+
 
 export type ModelInfo = {
   id: string;

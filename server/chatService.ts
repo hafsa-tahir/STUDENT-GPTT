@@ -1,3 +1,4 @@
+import { requireReadableDocumentText } from "../shared/documentIntegrity";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { aiRequests, conversations, documentChunks, documents, messageSources, messages, usageCounters } from "../drizzle/schema";
 import { invokeLLM, listLLMModels } from "./_core/llm";
@@ -88,6 +89,7 @@ async function retrieveDocumentContext(userId: number, documentId: number, query
   const document = await db.select().from(documents).where(and(eq(documents.id, documentId), eq(documents.userId, userId), eq(documents.status, "ready"))).limit(1);
   if (!document[0]) throw new Error("Document not found.");
   const chunks = await db.select().from(documentChunks).where(and(eq(documentChunks.documentId, documentId), eq(documentChunks.userId, userId))).limit(250);
+  requireReadableDocumentText(chunks.map(chunk => chunk.content).join("\n"));
   const terms = query.toLowerCase().split(/[^a-z0-9]+/).filter(term => term.length > 3).slice(0, 12);
   const ranked = chunks.map(chunk => ({ chunk, score: terms.reduce((total, term) => total + (chunk.content.toLowerCase().includes(term) ? 1 : 0), 0) })).sort((a, b) => b.score - a.score || a.chunk.chunkIndex - b.chunk.chunkIndex).slice(0, 6).map(result => result.chunk);
   return { document: document[0], chunks: ranked };

@@ -5,7 +5,7 @@ import { useSupabaseAuth } from "@/contexts/SupabaseAuthContext";
 import { trpc } from "@/lib/trpc";
 import { motion } from "framer-motion";
 import { BotMessageSquare, FileText, Plus, RefreshCcw, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 
 const learningModes = [
@@ -30,6 +30,7 @@ export default function Chat() {
   const [mode, setMode] = useState<(typeof learningModes)[number][0]>("teach");
   const [documentId, setDocumentId] = useState("");
   const [subjectId, setSubjectId] = useState("");
+  const sendLock = useRef(false);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,30 +42,10 @@ export default function Chat() {
     },
   });
   const send = trpc.chat.send.useMutation({
-    onSuccess: async (newAssistantMsg, variables) => {
-      utils.chat.get.setData({ conversationId: variables.conversationId }, old => {
-        if (!old) return old;
-        return {
-          ...old,
-          messages: [
-            ...old.messages,
-            {
-              id: Date.now() - 1,
-              conversationId: variables.conversationId,
-              userId: old.conversation.userId,
-              role: "user" as const,
-              content: variables.content,
-              model: null,
-              generationStatus: "complete",
-              createdAt: new Date(),
-            },
-            newAssistantMsg,
-          ],
-        };
-      });
+    onSuccess: async (_newAssistantMsg, variables) => {
       setPending(null);
       await utils.chat.get.invalidate({ conversationId: variables.conversationId });
-      utils.chat.list.invalidate();
+      await utils.chat.list.invalidate();
     },
     onError: caught => {
       setPending(null);
@@ -114,6 +95,9 @@ export default function Chat() {
   }
 
   async function sendMessage(content: string) {
+    if (sendLock.current || create.isPending || regenerate.isPending) return;
+    sendLock.current = true;
+    setPending(content);
     setError(null);
     let conversationId = activeId;
     try {
@@ -125,7 +109,6 @@ export default function Chat() {
         conversationId = conversation.id;
         setActiveId(conversationId);
       }
-      setPending(content);
       await send.mutateAsync({
         conversationId,
         content,
@@ -134,6 +117,9 @@ export default function Chat() {
     } catch (caught) {
       setPending(null);
       setError(caught instanceof Error ? caught.message : "Could not send your message.");
+    } finally {
+      sendLock.current = false;
+      setPending(null);
     }
   }
 
@@ -176,7 +162,7 @@ export default function Chat() {
 
               <button
                 onClick={startConversation}
-                disabled={create.isPending}
+                disabled={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
                 className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-white px-4 text-[12.5px] font-bold text-[#2D1826] shadow-md transition hover:bg-[#FDF3F3] hover:scale-[1.02]"
               >
                 <Plus className="h-4 w-4 text-[#724060]" /> New Chat
@@ -238,6 +224,7 @@ export default function Chat() {
                   return (
                     <button
                       key={conversation.id}
+                      disabled={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
                       onClick={() => {
                         setPending(null);
                         setActiveId(conversation.id);
@@ -303,7 +290,7 @@ export default function Chat() {
                   />
                   <button
                     onClick={() => activeId && regenerate.mutate({ conversationId: activeId })}
-                    disabled={regenerate.isPending || send.isPending}
+                    disabled={create.isPending || regenerate.isPending || send.isPending || Boolean(pending)}
                     className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#FDF3F3] px-3 text-[12px] font-semibold text-[#724060] hover:bg-[#F8E7E7] cursor-pointer"
                   >
                     <RefreshCcw className={`h-3.5 w-3.5 ${regenerate.isPending ? "animate-spin" : ""}`} />
@@ -316,7 +303,7 @@ export default function Chat() {
             <AIChatBox
               messages={displayMessages}
               onSendMessage={sendMessage}
-              isLoading={send.isPending || regenerate.isPending}
+              isLoading={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
               height="calc(100dvh - 320px)"
               placeholder="Ask about a concept, formula derivation, or practice question…"
               emptyStateMessage="Begin a focused study conversation"

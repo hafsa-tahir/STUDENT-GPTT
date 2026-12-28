@@ -128,7 +128,7 @@ export function createExpressApp() {
   app.post(
     ["/api/documents/upload", "/documents/upload"],
     express.json({ limit: UPLOAD_LIMITS.maxJsonBytes }),
-    express.raw({ type: ["application/pdf", "application/octet-stream"], limit: UPLOAD_LIMITS.maxPdfBytes }),
+    express.raw({ type: ["application/pdf", "application/octet-stream", "image/png", "image/jpeg", "image/webp"], limit: UPLOAD_LIMITS.maxPdfBytes }),
     async (req, res) => {
       try {
         const user = await authenticateSupabaseRequest(req);
@@ -162,7 +162,7 @@ export function createExpressApp() {
             const document = await uploadPrivatePdf(user.id, {
               buffer: pdfBuffer,
               name: originalName,
-              mimeType: "application/pdf",
+              mimeType: body.mimeType,
               byteSize: body.byteSize,
               subjectId,
               extractedText: body.extractedText || "",

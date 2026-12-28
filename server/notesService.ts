@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, like } from "drizzle-orm";
+import { requireReadableDocumentText, selectPageRange } from "../shared/documentIntegrity";
 import { documentChunks, documents, revisionGuides, stickyNotes, studyNotes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
@@ -50,13 +51,14 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
   const docId = input.documentId;
 
   if (!docId) {
-    const fallbackTopic = input.topic || input.scopeLabel || "Academic Subject";
+    const fallbackTopic = (input.topic || input.scopeLabel || "").trim();
+    if (fallbackTopic.length < 2) throw new Error("Enter a topic to study.");
     return {
       docId: null,
       docName: fallbackTopic,
       originalName: fallbackTopic,
       scopeLabel: input.scopeLabel || fallbackTopic,
-      scopeType: input.scopeType,
+      scopeType: "topic",
       fullText: "",
       promptContext: `Student Topic: ${fallbackTopic}\nRequested Scope: ${input.scopeType} — ${input.scopeLabel}`
     };
@@ -76,14 +78,9 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
   const rawExtracted = ((document[0] as any).extractedText || "").trim();
   const cleanDocName = extractDocumentTitle(rawExtracted, rawName);
 
-  const isWhole =
-    input.scopeType === "document" ||
-    !input.scopeLabel ||
-    input.scopeLabel.trim().toLowerCase() === "whole" ||
-    input.scopeLabel.trim().toLowerCase() === "all" ||
-    input.scopeLabel.trim().toLowerCase().includes("complete") ||
-    input.scopeLabel.trim().toLowerCase().includes("whole book") ||
-    input.scopeLabel.trim().toLowerCase().includes("all chapters");
+  const isWhole = input.scopeType === "document";
+  const isPageRange = input.scopeType === "range";
+  requireReadableDocumentText(rawExtracted);
 
   let chunks: Array<{ chunkIndex: number; content: string; sectionLabel?: string | null }> = [];
 
@@ -96,10 +93,10 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
         sectionLabel: documentChunks.sectionLabel
       })
       .from(documentChunks)
-      .where(eq(documentChunks.documentId, docId))
+      .where(and(eq(documentChunks.documentId, docId), eq(documentChunks.userId, userId)))
       .orderBy(asc(documentChunks.chunkIndex))
       .limit(50);
-  } else {
+  } else if (!isPageRange) {
     // Look for matching chunks based on chapter/section keyword
     const label = input.scopeLabel.trim();
     const matching = await db
@@ -109,31 +106,20 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
         sectionLabel: documentChunks.sectionLabel
       })
       .from(documentChunks)
-      .where(and(eq(documentChunks.documentId, docId), like(documentChunks.content, `%${label}%`)))
+      .where(and(eq(documentChunks.documentId, docId), eq(documentChunks.userId, userId), like(documentChunks.content, `%${label}%`)))
       .orderBy(asc(documentChunks.chunkIndex))
       .limit(20);
 
-    if (matching.length > 0) {
-      chunks = matching;
-    } else {
-      // If no exact substring match, load chronological chunks so LLM has real text rather than empty content
-      chunks = await db
-        .select({
-          chunkIndex: documentChunks.chunkIndex,
-          content: documentChunks.content,
-          sectionLabel: documentChunks.sectionLabel
-        })
-        .from(documentChunks)
-        .where(eq(documentChunks.documentId, docId))
-        .orderBy(asc(documentChunks.chunkIndex))
-        .limit(30);
-    }
+    if (!matching.length) throw new Error("The requested chapter or section could not be found. Use words from its heading, or choose Complete Document.");
+    chunks = matching;
   }
 
   let contentText = "";
   const fullExtracted = ((document[0] as any).extractedText || "").trim();
 
-  if (isWhole && fullExtracted.length > 100) {
+  if (isPageRange) {
+    contentText = selectPageRange(fullExtracted, input.scopeLabel);
+  } else if (isWhole && fullExtracted.length > 0) {
     // Use continuous, un-chopped extractedText for complete A-to-Z document coverage
     contentText = fullExtracted;
   } else {
@@ -157,16 +143,18 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
       if (chunkStr) mergedParts.push(chunkStr);
     }
     contentText = mergedParts.join("\n\n").trim();
-    if (!contentText) contentText = fullExtracted;
+    if (!contentText) throw new Error("No indexed text matched the requested scope.");
   }
 
   // Strip [Page N] markers, repeated running headers, Table-of-Contents dot-leader blocks, and scan watermarks
+  requireReadableDocumentText(contentText);
   contentText = cleanDocumentText(contentText);
+  requireReadableDocumentText(contentText);
 
   const promptContext = `Document Name: ${document[0].originalName} (${cleanDocName})
 Requested Study Scope: ${input.scopeType} - ${isWhole ? "Complete Document From Start to Finish (A to Z)" : input.scopeLabel}
 
-STRICT BOUNDING RULE: You MUST generate notes ONLY from the provided document content below. Cover the ENTIRE document thoroughly from beginning to end (A to Z) without skipping any section, formula, derivation, or worked example. Do NOT invent outside topics.
+STRICT BOUNDING RULE: Use ONLY the provided text from the requested scope. Do NOT invent outside topics or claim coverage of parts not provided.
 
 FULL DOCUMENT CONTENT (Read thoroughly from start to finish):
 ${contentText.slice(0, 32000)}`;
@@ -398,7 +386,7 @@ export async function generateStudyNotes(userId: number, input: SourceInput & { 
     cleanTitle = `${source.docName}: ${input.scopeLabel || "Study Notes"}`;
   }
 
-  const systemPrompt = `You are a distinguished academic professor and master notes author. 
+  const systemPrompt = !source.docId ? "You are an academic study tutor. Generate accurate and concrete general-topic notes from your knowledge. No document is attached. Do not invent source citations. Return a JSON object with overview, sections (each heading, explanation and bullets), and revisionReminders." : `You are a distinguished academic professor and master notes author.
 Your objective is to produce exhaustive, fully comprehensive, and rigorous academic study notes based entirely on the provided document text.
 
 CRITICAL INSTRUCTIONS (ZERO-OMISSION & ZERO-ADDITION MODE):
@@ -470,6 +458,8 @@ ${wrapUntrusted(seg.text, "DOCUMENT")}`;
         { role: "user", content: segPrompt }
       ],
       response_format: { type: "json_object" },
+      validationKey: "notes-segment-v1",
+      acceptJson: raw => normalizeNotesContent(raw, { ...source, fullText: "" }).sections.length > 0,
       maxTokens: 2800
     });
     if (segResp?.model) modelUsed = segResp.model;
@@ -589,24 +579,27 @@ Return ONLY a JSON object: {"fixes": [{"index": 1, "bullet": "<corrected complet
           { role: "user", content: userPrompt }
         ],
         response_format: { type: "json_object" },
-        maxTokens: 2400
+        validationKey: "notes-v1",
+        acceptJson: raw => normalizeNotesContent(raw, { ...source, fullText: "" }).sections.length > 0,
+        maxTokens: 2800
       });
 
       const parsedRaw = safeParseJSON<unknown>(text(response?.choices?.[0]?.message?.content), {});
       content = normalizeNotesContent(parsedRaw, source);
       if (response?.model) modelUsed = response.model;
     } catch (err) {
-      console.warn("LLM invoke failed in generateStudyNotes; using authentic document extractor:", err);
-      content = normalizeNotesContent({}, source);
+      console.warn("LLM invoke failed in generateStudyNotes:", err);
+      throw new Error("Notes could not be generated. Please try again with a smaller scope.");
     }
   }
 
+  if (!content?.sections.length) throw new Error("The AI did not return usable study notes. Please try again.");
   const db = database(await getDb());
   let targetSubjectId = input.subjectId ?? null;
   const docId = source.docId ?? input.documentId ?? null;
   if (!targetSubjectId && docId) {
     try {
-      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(eq(documents.id, docId)).limit(1);
+      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(and(eq(documents.id, docId), eq(documents.userId, userId))).limit(1);
       if (docRow[0]?.subjectId) targetSubjectId = docRow[0].subjectId;
     } catch {}
   }
@@ -658,7 +651,7 @@ export async function generateRevisionGuide(userId: number, input: SourceInput &
     messages: [
       {
         role: "system",
-        content: `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
+        content: !source.docId ? "You are an academic revision tutor. No document is attached. Create a concrete general-topic revision guide using accurate knowledge. Return a JSON object with oneLineSummary, overview, keyDefinitions (term, definition, memoryTip), formulaBank (name, formula, variables, whenToUse; empty if not applicable), blocks (title, focus, coreSummary, keyFormula, keyTakeaways, commonMistakes, mnemonic) and selfCheck. Do not invent citations." : `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
 STRICT FIDELITY RULES:
 - Copy every formula, constant, unit, and numerical substitution accurately from the source text; verify dimensions/units and vector directions (e.g. E = -grad V means E is parallel to -grad V and perpendicular to equipotential surfaces).
 - Always state sign/domain conditions (e.g. "for Q > 0") and limiting cases.
@@ -683,11 +676,20 @@ Return ONLY a valid JSON object with:
       },
       {
         role: "user",
-        content: `Create a complete, document-grounded revision guide titled '${cleanTitle}' strictly from the document below. Return ONLY a valid JSON object:\n\n${wrapUntrusted(revContext, "DOCUMENT")}`
+        content: `Create a revision guide titled '${cleanTitle}' using ${source.docId ? 'only the provided document text' : 'the provided topic and general subject knowledge'}. Return ONLY a valid JSON object:\n\n${wrapUntrusted(revContext, "DOCUMENT")}`
       }
     ],
     response_format: { type: "json_object" },
-    maxTokens: 2400
+    validationKey: "revision-v1",
+    acceptJson: value => {
+      const raw = value as Record<string, unknown>;
+      return typeof raw?.oneLineSummary === "string" && raw.oneLineSummary.trim().length > 10
+        && typeof raw.overview === "string" && raw.overview.trim().length > 25
+        && Array.isArray(raw.blocks) && raw.blocks.length > 0 && raw.blocks.every(block =>
+          block && typeof block.title === "string" && typeof block.coreSummary === "string"
+          && block.coreSummary.trim().length > 10 && Array.isArray(block.keyTakeaways));
+    },
+    maxTokens: 3000
   });
 
   const rawParsed = safeParseJSON<Record<string, any>>(text(response?.choices?.[0]?.message?.content), {});
@@ -774,18 +776,7 @@ Return ONLY a valid JSON object with:
     };
   });
 
-  if (blocks.length === 0) {
-    const parsedFromDoc = parseRealAcademicNotes(source.fullText || "", topicName);
-    blocks = parsedFromDoc.map((sec, idx) => ({
-      title: sec.heading || `Block ${idx + 1}: ${topicName}`,
-      focus: `Master the core principles and mechanisms in ${sec.heading || topicName}`,
-      coreSummary: sec.explanation,
-      keyFormula: "",
-      keyTakeaways: sec.bullets,
-      commonMistakes: [`Verify all definitions, boundary conditions, and steps from ${sec.heading || topicName}.`],
-      mnemonic: `Connect ${sec.heading || topicName} directly to the worked examples in the document.`
-    }));
-  }
+  if (blocks.length === 0) throw new Error("The AI did not return a usable revision guide. Please try again.");
 
   let selfCheck = Array.isArray(rawParsed.selfCheck) ? rawParsed.selfCheck.map(String).filter(Boolean) : [];
   if (selfCheck.length === 0) {
@@ -803,7 +794,7 @@ Return ONLY a valid JSON object with:
   const docId = source.docId ?? input.documentId ?? null;
   if (!targetSubjectId && docId) {
     try {
-      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(eq(documents.id, docId)).limit(1);
+      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(and(eq(documents.id, docId), eq(documents.userId, userId))).limit(1);
       if (docRow[0]?.subjectId) targetSubjectId = docRow[0].subjectId;
     } catch {}
   }
@@ -866,18 +857,11 @@ export async function askDocumentGrounded(
   const db = database(await getDb());
 
   // Check document access
-  let doc = await db
+  const doc = await db
     .select()
     .from(documents)
     .where(and(eq(documents.id, input.documentId), eq(documents.userId, userId), eq(documents.status, "ready")))
     .limit(1);
-  if (!doc[0]) {
-    doc = await db
-      .select()
-      .from(documents)
-      .where(and(eq(documents.id, input.documentId), eq(documents.status, "ready")))
-      .limit(1);
-  }
   if (!doc[0]) throw new Error("Document not found or not ready.");
 
   const docName = doc[0].originalName;
@@ -893,7 +877,7 @@ export async function askDocumentGrounded(
       pageEnd: documentChunks.pageEnd
     })
     .from(documentChunks)
-    .where(eq(documentChunks.documentId, input.documentId))
+    .where(and(eq(documentChunks.documentId, input.documentId), eq(documentChunks.userId, userId)))
     .orderBy(asc(documentChunks.chunkIndex))
     .limit(40);
 
@@ -902,6 +886,7 @@ export async function askDocumentGrounded(
     docText = doc[0].extractedText || "";
   }
   docText = docText.replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "").trim();
+  requireReadableDocumentText(docText);
 
   // Find relevant snippets for citations
   const qWords = input.question.toLowerCase().split(/\s+/).filter(w => w.length > 3);
@@ -921,14 +906,6 @@ export async function askDocumentGrounded(
   }
 
   // If none matched keywords, cite first chunk
-  if (relevantSnippets.length === 0 && chunks.length > 0) {
-    relevantSnippets.push({
-      chunkIndex: chunks[0].chunkIndex,
-      preview: chunks[0].content.slice(0, 180).replace(/\s+/g, " ").trim(),
-      page: chunks[0].pageStart
-    });
-  }
-
   const systemPrompt = `You are an authoritative, strictly grounded academic AI tutor.
 The student is asking a question about the uploaded document: "${docName}" (${cleanName}).
 
