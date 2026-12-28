@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { uploadPrivatePdf } from "../documentService";
 import { hasReadableDocumentText, requireReadableDocumentText, selectPageRange, MAX_SERVERLESS_UPLOAD_BYTES, MAX_SERVERLESS_JSON_BYTES } from "../../shared/documentIntegrity";
 
 describe("study-source integrity", () => {
@@ -35,5 +36,29 @@ describe("study-source integrity", () => {
   });
   it("keeps original base64 comfortably below the JSON cap", () => {
     expect(Math.ceil(MAX_SERVERLESS_UPLOAD_BYTES / 3) * 4 + 4096).toBeLessThan(MAX_SERVERLESS_JSON_BYTES);
+  });
+});
+
+describe("original binary upload boundary", () => {
+  it.each([
+    undefined,
+    null,
+    "not a Buffer",
+    [37, 80, 68, 70, 45],
+    { length: 100, type: "Buffer", data: [37, 80, 68, 70, 45] },
+    new Uint8Array([37, 80, 68, 70, 45]),
+    Buffer.alloc(0),
+  ])("rejects untyped, array, fake Buffer or empty upload before storage: %s", async value => {
+    await expect(uploadPrivatePdf(1, {
+      name: "sample.pdf",
+      buffer: value as unknown as Buffer,
+    })).rejects.toMatchObject({ name: "UploadRejectedError", status: 422 });
+  });
+
+  it("rejects an actual Buffer with a non-document signature before storage", async () => {
+    await expect(uploadPrivatePdf(1, {
+      name: "sample.pdf",
+      buffer: Buffer.from("not an actual PDF, PNG, JPEG or WebP"),
+    })).rejects.toMatchObject({ name: "UploadRejectedError", status: 415 });
   });
 });

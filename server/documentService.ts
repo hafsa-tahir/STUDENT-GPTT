@@ -205,14 +205,21 @@ export interface UploadPrivatePdfInput {
 export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInput) {
   const safeName = sanitizeFileName(file.name);
 
-  if (!file.buffer?.length) {
+  // Validate the runtime type at the service boundary, not just the TypeScript annotation.
+  // Copy into a real Buffer before using byte-oriented properties or handing data to parsers.
+  const sourceBuffer: unknown = file.buffer;
+  if (!Buffer.isBuffer(sourceBuffer)) {
     throw new UploadRejectedError("The original file is required. Choose a smaller file and re-upload it.", 422);
   }
-  const hasBuffer = true;
-  const detectedType = detectFileType(file.buffer);
-  if (file.buffer.length > MAX_PDF_BYTES) {
+  const sourceByteSize = Buffer.byteLength(sourceBuffer);
+  if (sourceByteSize === 0) {
+    throw new UploadRejectedError("The original file is required. Choose a smaller file and re-upload it.", 422);
+  }
+  if (sourceByteSize > MAX_PDF_BYTES) {
     throw new UploadRejectedError(`Document files must be ${Number((MAX_PDF_BYTES / (1024 * 1024)).toFixed(1))} MB or smaller.`, 413);
   }
+  const buffer = Buffer.from(sourceBuffer);
+  const detectedType = detectFileType(buffer);
   // Validate the actual signature, not the untrusted extension or client MIME.
   if (!detectedType) throw new UploadRejectedError("Only PDF, PNG, JPEG and WebP files are supported.", 415);
   const isPdf = detectedType === "pdf";
@@ -240,7 +247,7 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
   }
 
   // Never store a generated stand-in instead of the student's original file.
-  const bufferToStore = file.buffer;
+  const bufferToStore = buffer;
   const reportedByteSize = bufferToStore.length;
   const extension = isPdf ? "pdf" : detectedType === "jpeg" ? "jpg" : detectedType;
   const storageName = `${safeName.replace(/\.[^.]+$/, "")}.${extension}`;
@@ -288,7 +295,7 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
 
         const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
         const loadingTask = pdfjsLib.getDocument({
-          data: new Uint8Array(file.buffer!),
+          data: new Uint8Array(buffer),
           useSystemFonts: true,
           disableFontFace: true,
           isEvalSupported: false,
@@ -340,12 +347,12 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
     }
 
     // Strategy 2: Modern pdf-parse v2 (PDFParse class)
-    if (!content && hasBuffer && file.buffer!.subarray(0, 4).equals(Buffer.from("%PDF"))) {
+    if (!content && isPdf && buffer.subarray(0, 4).equals(Buffer.from("%PDF"))) {
       try {
         const pdfModule = (await import("pdf-parse")) as any;
         const PDFParseClass = pdfModule.PDFParse;
         if (typeof PDFParseClass === "function") {
-          const parser = new PDFParseClass({ data: new Uint8Array(file.buffer!) });
+          const parser = new PDFParseClass({ data: new Uint8Array(buffer) });
           const result = await withProcessingBudget<{ text: string; total: number }>(parser.getText(), UPLOAD_LIMITS.parseTimeoutMs, "PDF text extraction")
             .finally(async () => { try { await parser.destroy(); } catch { /* ignore */ } });
           if (result && hasReadableDocumentText(result.text)) {
@@ -369,8 +376,8 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
       .trim();
 
     const includeImages = file.includeImages !== false;
-    const originalImageUrl = !isPdf && file.buffer!.length <= UPLOAD_LIMITS.maxPageImageBytes
-      ? `data:${storageMime};base64,${file.buffer!.toString("base64")}`
+    const originalImageUrl = !isPdf && buffer.length <= UPLOAD_LIMITS.maxPageImageBytes
+      ? `data:${storageMime};base64,${buffer.toString("base64")}`
       : null;
     const pageImages = rawPageImages.length ? rawPageImages : originalImageUrl ? [originalImageUrl] : [];
     const hasPageImages = pageImages.length > 0;
@@ -387,7 +394,7 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
           pageCount: pageCount ?? 1,
           fileName: safeName,
           pageImages,
-          pdfBuffer: isPdf ? file.buffer : null,
+          pdfBuffer: isPdf ? buffer : null,
           hasExistingText: alphanumericCount >= 80,
         });
 

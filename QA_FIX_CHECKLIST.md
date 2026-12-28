@@ -1,6 +1,6 @@
 # StudentGPT live QA remediation checklist
 Baseline: upstream main cf548b67584a1d83a771cc695d7efb2a91c48996 (2026-12-28).
-**Status: local source changes; no upstream push; no production deployment or database mutation.**
+**Status: review branch pushed, PR #2 open; production unchanged.**
 A checked item denotes a source change, not a claim of live validation.
 
 ## P0 — correctness, data integrity and security
@@ -24,10 +24,11 @@ A checked item denotes a source change, not a claim of live validation.
 
 ## P2 — verification / production follow-up
 - [x] Added document integrity, page scope, provider structured output and cross-user cache regression cases; updated HF fail-closed tests.
-- [ ] Confirm final clean frozen-lockfile CI typecheck/unit/build and real SQL integration tests using a full checkout; locally installed dependency tree came from pnpm 11 and original lockfile was restored.
+- [x] First review commit dee02c5: clean frozen-lockfile CI install, typecheck, unit tests, build, bundle secret scan and real MySQL integration all passed.
 - [ ] Live smoke tests of new PDF/image uploads, OCR, quiz/flashcards, all eight tutor modes, revision/Q&A, research export and mobile layouts after preview/deployment.
 - [ ] Validate live provider keys and quotas, TiDB least privilege/schema, Supabase storage/auth, CSP enforcement, production secrets, monitoring, time-zone/session logic and 5–6k requests/day load capacity. No production database changes without a reviewed migration and backup plan.
-- [ ] Publish to a review branch and verify CI/Vercel preview, then merge main and verify production. Current GitHub connection has pull but not push permissions; browser is signed in as a different account.
+- [x] Published 27 verified source files to security/studentgpt-qa-fixes; exact Git blob checksums all matched; Vercel preview builds completed.
+- [ ] Recheck follow-up security commit CI, CodeQL alerts, and dependency audit; verify preview functionality and HF configuration before merging main. Existing Netlify preview integration reported failure, separate from Vercel.
 
 ## Local verification (2026-12-28)
 - TypeScript `tsc --noEmit`: PASS, zero errors on final source.
@@ -36,3 +37,9 @@ A checked item denotes a source change, not a claim of live validation.
 - Initial production build: PASS (frontend and both server bundles); bundle-size warning remains.
 - Git diff whitespace/syntax checks: PASS; patch can be reverse-applied on the edited checkout.
 - Full locked CI and live-provider/DB testing are still required before a production merge.
+
+## CI follow-up (2026-12-28)
+- GitHub Actions first review commit passed the frozen install, TypeScript, unit suite, production build, full-history and built-bundle secret scans, and real MySQL integration.
+- Dependency audit flagged mysql2 <=3.24.6 and parse5 >=7.0.0 <8.1.1. Target patched versions and regenerate with the pinned pnpm version. Do not skip or weaken the audit.
+- CodeQL flagged three type-confusion flows from raw HTTP body to the PDF upload service. Validate the actual runtime Buffer type, bound byte size before copying, and use a fresh Buffer throughout parsing/storage/OCR. Eight new invalid-input regression cases passed locally.
+- Keep PR open until new CI/CodeQL results are checked. No credential rotation, DB migration, or production merge has been performed.
