@@ -41,7 +41,7 @@ import type { DiagramSpec } from "@shared/safeDiagram";
 
 type NoteContent = {
   overview?: string;
-  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[]; diagram?: DiagramSpec | null }>;
+  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[]; diagram?: DiagramSpec | null; sourcePage?: number | null; sourceExcerpt?: string }>;
   revisionReminders?: string[];
 };
 
@@ -952,6 +952,12 @@ export default function Notes() {
                               className="mt-2 text-[13.5px] leading-6 text-[#724060]/90"
                             />
 
+                            {section.sourceExcerpt && (
+                              <details className="mt-3 rounded-xl border border-[#F8E7E7] px-3 py-2 text-xs text-[#724060]">
+                                <summary className="cursor-pointer font-semibold">{section.sourcePage ? `Source: page ${section.sourcePage}` : "Source excerpt (page unknown)"}</summary>
+                                <p className="mt-2 whitespace-pre-wrap break-words leading-6">{section.sourceExcerpt}</p>
+                              </details>
+                            )}
                             {section.diagram && <SafeDiagram diagram={section.diagram} />}
 
                             <div className="mt-4 border-t border-[#F8E7E7] pt-3">

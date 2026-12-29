@@ -7,6 +7,8 @@ import { storageGetSignedUrl, storagePut } from "./storage";
 import { searchResearchVideos } from "./youtubeService";
 import { safeFetch, SafeFetchError } from "./security/ssrf";
 import { logSecurityEvent } from "./security/errors";
+import { retrieveResearchReferences, referenceContext, validateReferenceMarkers } from "./researchReferences";
+import { wrapUntrusted } from "./security/promptSafety";
 
 function database<T>(value: T | null): T { if (!value) throw new Error("The database connection is not available."); return value; }
 function content(value: unknown) { return typeof value === "string" ? value : ""; }
@@ -102,6 +104,7 @@ export function createResearchMarkdown(input: ExportInput) {
     ...quoteSection,
     "",
     "## Reference Appendix & Resources",
+    ...(Array.isArray(board.retrievedReferences) ? board.retrievedReferences.map((ref: any) => `- [${ref.id}] ${ref.title} — ${ref.url}\n  ${ref.evidence}`) : []),
     "",
     "### Recommended Video Lectures",
     ...input.videos.map(video => `- ${video.title} — ${video.url}${video.relevance ? `\n  Relevance: ${video.relevance}` : ""}`),
@@ -276,9 +279,12 @@ export async function synthesizeResearchBrief(userId: number, briefId: number) {
   await db.update(researchBriefs).set({ status: "generating", failureReason: null }).where(and(eq(researchBriefs.id, briefId), eq(researchBriefs.userId, userId)));
 
   try {
-    const sourceNotes = loaded.sources.length
+    const references = await retrieveResearchReferences(loaded.brief.title);
+    const userSourceNotes = loaded.sources.length
       ? loaded.sources.map(source => `Source note: ${source.title}${source.url ? ` (${source.url})` : ""}\n${source.note ?? ""}`).join("\n\n")
       : "";
+    const sourceNotes = wrapUntrusted(userSourceNotes + "\n\nRetrieved bibliographic records and available abstracts:\n" + referenceContext(references), "RESEARCH_SOURCES");
+    const evidenceRule = "Use [R1], [R2], etc. only for retrieved records that actually support the statement. A title alone does not establish a factual claim. Never invent DOI, source IDs, named institutions, historical dates, or empirical breakthroughs. For unsupported historical/current claims state that evidence is unavailable. Frame future possibilities as questions, not predictions.";
     const title = loaded.brief.title;
     const prompt = buildResearchUserPrompt(title, loaded.brief.researchQuestion, sourceNotes);
 
@@ -372,7 +378,7 @@ Return ONLY a valid JSON object with these exact keys:
       try {
         const resp1 = await invokeLLM({
           messages: [
-            { role: "system", content: RESEARCH_SYSTEM_PROMPT },
+            { role: "system", content: RESEARCH_SYSTEM_PROMPT + "\n" + evidenceRule },
             { role: "user", content: pass1Prompt }
           ],
           temperature: 0.25,
@@ -384,7 +390,7 @@ Return ONLY a valid JSON object with these exact keys:
 
         const resp2 = await invokeLLM({
           messages: [
-            { role: "system", content: RESEARCH_SYSTEM_PROMPT },
+            { role: "system", content: RESEARCH_SYSTEM_PROMPT + "\n" + evidenceRule },
             { role: "user", content: pass2Prompt }
           ],
           temperature: 0.25,
@@ -411,7 +417,7 @@ Return ONLY a valid JSON object with these exact keys:
           futureOutlook: joinParas(part1.futureOutlook_paragraph_1, part1.futureOutlook_paragraph_2) || part1.futureOutlook || part2.futureOutlook,
         };
 
-        if (isValidSynthesis(combined)) {
+        if (isValidSynthesis(combined) && validateReferenceMarkers(JSON.stringify(combined),references)) {
           parsed = combined;
           break;
         } else {
@@ -438,12 +444,14 @@ Return ONLY a valid JSON object with these exact keys:
 
     const parsedBoard = (parsed.boardContent && typeof parsed.boardContent === "object" ? parsed.boardContent : {}) as Record<string, unknown>;
 
+    const supportedDetail = (value:string) => references.length && /\[R\d+\]/.test(value) ? value : "No retrieved reference substantiates this section. Consult primary literature before making specific claims.";
     const boardContent = {
+      retrievedReferences: references,
       topicType: parsed.topicType.trim(),
       definition: parsed.definition.trim(),
       description: parsed.overview.trim(),
       howItWorks: parsed.howItWorks.trim(),
-      pastSummary: parsed.pastSummary.trim(),
+      pastSummary: supportedDetail(parsed.pastSummary.trim()),
       presentAndContributors: (() => {
         const raw = parsed.presentAndContributors.trim();
         const isUnverified = (parsed.overview || "").toLowerCase().includes("absence from peer-reviewed") ||
@@ -453,11 +461,11 @@ Return ONLY a valid JSON object with these exact keys:
         if (isUnverified && hasGenericDump) {
           return `Specific institutional affiliations for "${title}" have not been verified. Consult primary sources before citing them.`;
         }
-        return raw;
+        return supportedDetail(raw);
       })(),
       futureOutlook: parsed.futureOutlook.trim(),
       quote: cleanQuote,
-      limitations: cleanLimitations,
+      limitations: [...cleanLimitations, references.length ? "Retrieved references contain bibliographic metadata and available abstracts, not independently verified full text. Check each cited assertion against the original publication." : "Reference retrieval returned no sources. This is an unverified study guide, not a citable research paper."],
       projectFocus: typeof parsedBoard.projectFocus === "string" && !parsedBoard.projectFocus.includes("<")
         ? parsedBoard.projectFocus.trim()
         : `Key insights and mastery of ${title}`,

@@ -43,3 +43,17 @@ A checked item denotes a source change, not a claim of live validation.
 - Dependency audit flagged mysql2 <=3.24.6 and parse5 >=7.0.0 <8.1.1. Target patched versions and regenerate with the pinned pnpm version. Do not skip or weaken the audit.
 - CodeQL flagged three type-confusion flows from raw HTTP body to the PDF upload service. Validate the actual runtime Buffer type, bound byte size before copying, and use a fresh Buffer throughout parsing/storage/OCR. Eight new invalid-input regression cases passed locally.
 - Keep PR open until new CI/CodeQL results are checked. No credential rotation, DB migration, or production merge has been performed.
+
+## PDF-based second QA pass (2026-12-28)
+The live production baseline was tested with a real three-page networking lecture, not a topic-only equation prompt. It had 15 source units. Production Notes Q&A returned false negatives on two in-document examples; revision page 2 included unrelated pages. Quiz score and flashcard rating did not refresh in history.
+
+- [x] Replace first-match document Q&A chunks with ranked, page-bounded evidence from the owned original extracted text; validate quoted evidence before returning citations. Small PDFs use all selected source evidence.
+- [x] Unify exact range and chapter/section scope across notes, revision, quiz and flashcards. Read both supported legacy and current page delimiters. Refuse missing/ambiguous scopes and refuse large selections rather than silently sample or truncate them.
+- [x] Generate one explained note section per identifiable source unit; require every unit ID before saving, preserve original excerpt and server-assigned page reference in each section. New PDF extraction retains line boundaries.
+- [x] Persist quiz attempt/answer rows atomically; refresh quiz and review history immediately, surface review errors, disable duplicate pending actions.
+- [x] Derive due-card views and next review dates from persisted review outcomes (Again 10 min, Hard 1 day, Good 3 days, Easy 7 days).
+- [x] Retrieve actual Crossref DOI metadata and available abstracts, reject invented reference IDs, display source metadata and limitations, suppress historical/current details without retrieved citations. This is not independent full-text or claim-level verification.
+- [x] Add regression cases for the two PDF examples, exact scopes/legacy delimiters, evidence integrity, full source-unit reconstruction, due dates, and retrieved DOI references. Add isolated DB owner history persistence and authorization test.
+- [x] Local actual PDF extraction and segmentation: 3 pages, 15 units; top-ranked evidence includes 192.168.50.127 and 16 seconds, page 2 excludes page 3; named/numeric section selection tested.
+- [x] Local automated suite: 375 passed, 43 skipped (credential/dedicated DB-dependent tests); new isolated DB persistence test must be run by GitHub CI. Separate final targeted tests passed 7/7.
+- [ ] Verify GitHub CI and Vercel deployment, then repeat production PDF generation, Q&A, scope selection, quiz scoring/history, flashcard reviews, tutor, research, planner and subject hub. AI output still needs factual evaluation; the verified source excerpts provide coverage, not a guarantee that every generated explanation is correct.

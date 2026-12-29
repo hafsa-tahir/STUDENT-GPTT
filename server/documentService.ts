@@ -320,10 +320,10 @@ export async function uploadPrivatePdf(userId: number, file: UploadPrivatePdfInp
               const page = await pdfDocument.getPage(i);
               const textContent = await page.getTextContent();
               const pageStrings = textContent.items
-                .map((item: any) => item.str)
+                .map((item: any) => typeof item.str === "string" ? item.str + (item.hasEOL ? "\n" : " ") : "")
                 .filter(Boolean);
               if (pageStrings.length > 0) {
-                const pageText = `[Page ${i}]\n${pageStrings.join(" ")}`;
+                const pageText = `[Page ${i}]\n${pageStrings.join("")}`;
                 collectedChars += pageText.length;
                 pageTexts.push(pageText);
                 if (collectedChars > UPLOAD_LIMITS.maxExtractedChars) throw new UploadRejectedError("Document text exceeds the extraction limit. Split the PDF into smaller sections.", 413);

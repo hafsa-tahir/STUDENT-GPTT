@@ -51,6 +51,7 @@ type Board = {
   misconceptions?: string[];
   verificationChecklist?: string[];
   limitations?: string[];
+  retrievedReferences?: Array<{id:string;title:string;url:string;evidence:string}>;
 };
 
 function strings(value: unknown): string[] { 
@@ -1024,6 +1025,18 @@ export default function Research() {
                     </section>
                   </div>
 
+                  {Boolean(projectBoard.retrievedReferences?.length) && (
+                    <section className="mt-6 border border-[#F8E7E7] bg-white p-5 shadow-sm">
+                      <h3 className="text-[14px] font-bold">Retrieved academic references</h3>
+                      <p className="mt-1 text-xs text-[#724060]">Crossref bibliographic records and available abstracts. Verify claims against the full publications.</p>
+                      <ul className="mt-3 space-y-3">
+                        {projectBoard.retrievedReferences?.map(ref => <li key={ref.id} className="text-xs leading-5 text-[#724060]">
+                          <a href={safeExternalUrl(ref.url)} target="_blank" rel="noopener noreferrer" className="font-semibold underline">[{ref.id}] {ref.title}</a>
+                          <details><summary className="cursor-pointer">Retrieved evidence</summary><p>{ref.evidence}</p></details>
+                        </li>)}
+                      </ul>
+                    </section>
+                  )}
                   {/* Source Desk */}
                   <section className="mt-6 border border-[#F8E7E7] bg-[#FDF3F3] p-5 shadow-sm">
                     <div className="flex items-center gap-2">

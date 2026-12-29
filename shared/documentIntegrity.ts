@@ -30,19 +30,38 @@ export function requireReadableDocumentText(value: unknown): asserts value is st
 export const MAX_SERVERLESS_UPLOAD_BYTES = Math.floor(2.4 * 1024 * 1024);
 export const MAX_SERVERLESS_JSON_BYTES = 4 * 1024 * 1024;
 
-/** Select exact page text from explicit PDF.js page delimiters. Never silently broaden a requested range. */
+export type IndexedPage = { page: number; text: string };
+
+/** Support both server PDF.js markers and legacy pdf-parse page-ending markers.
+ * Visual summaries without page provenance are not part of a precise page scope. */
+export function indexedPages(raw: string): IndexedPage[] {
+  const text = raw.split("\n\n[Visual Diagrams, Figures & Slide Analysis]")[0];
+  const starts = [...text.matchAll(/^\[Page\s+(\d+)\][ \t]*(?:\r?\n|$)/gim)];
+  if (starts.length) return starts.map((m, i) => ({
+    page: Number(m[1]), text: text.slice(m.index! + m[0].length, starts[i + 1]?.index ?? text.length).trim()
+  }));
+  const ends = [...text.matchAll(/^[ \t]*--[ \t]*(\d+)[ \t]+of[ \t]+(\d+)[ \t]*--[ \t]*$/gim)];
+  if (ends.length && !text.slice(ends.at(-1)!.index! + ends.at(-1)![0].length).trim()) {
+    let offset = 0;
+    return ends.map(m => {
+      const page = { page: Number(m[1]), text: text.slice(offset, m.index).trim() };
+      offset = m.index! + m[0].length;
+      return page;
+    });
+  }
+  return [];
+}
+
 export function selectPageRange(text: string, label: string): string {
   const match = /^(?:pages?\s*)?(\d+)\s*(?:[-–]\s*(\d+))?$/i.exec(label.trim());
   if (!match) throw new Error("Use a page number or range, for example 2-5.");
   const first = Number(match[1]), last = Number(match[2] ?? match[1]);
   if (first < 1 || last < first || last > 500) throw new Error("Invalid page range.");
-  text = text.split("\n\n[Visual Diagrams, Figures & Slide Analysis]")[0];
-  const markers = [...text.matchAll(/^\[Page (\d+)\]\s*$/gm)];
-  if (!markers.length) throw new Error("Page locations are unavailable. Re-upload the PDF or choose a chapter or topic.");
-  const selected = markers.flatMap((marker, index) => {
-    const page = Number(marker[1]);
-    return page >= first && page <= last ? [text.slice(marker.index, markers[index + 1]?.index ?? text.length)] : [];
-  });
-  if (selected.length !== last - first + 1) throw new Error("Some requested pages have no indexed text. Re-upload or select a readable range.");
-  return selected.join("\n");
+  const pages = indexedPages(text);
+  if (!pages.length) throw new Error("Page locations are unavailable. Re-upload the PDF or choose a chapter or topic.");
+  const selected = pages.filter(p => p.page >= first && p.page <= last);
+  if (selected.length !== last - first + 1 || selected.some((p, i) => p.page !== first + i || !hasReadableDocumentText(p.text))) {
+    throw new Error("Some requested pages have no indexed text. Re-upload or select a readable range.");
+  }
+  return selected.map(p => `[Page ${p.page}]\n${p.text}`).join("\n\n");
 }

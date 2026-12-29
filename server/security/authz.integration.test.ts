@@ -180,6 +180,22 @@ describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", 
     await expect(learn.reviewFlashcard(B, a.card, "good")).rejects.toThrow();
   });
 
+  it("persists the owner's scored attempt, every answer and card review, without exposing them to another user", async () => {
+    const quiz = await learn.getQuiz(A,a.quiz);
+    const result = await learn.submitQuiz(A,a.quiz,[{questionId:quiz.questions[0].id,answer:"a"}]);
+    expect(result.score).toBe(1);
+    const rows = await learn.listQuizAttemptHistory(A);
+    expect(rows.some(row=>row.id===result.attemptId && row.score===1 && row.totalQuestions===1)).toBe(true);
+    const db=(await dbm.getDb())!;
+    const answers=await db.select().from(schema.attemptAnswers).where(drizzleOps.eq(schema.attemptAnswers.attemptId,result.attemptId));
+    expect(answers).toHaveLength(1);
+    expect(answers[0].isCorrect).toBe(true);
+    await learn.reviewFlashcard(A,a.card,"good");
+    expect((await learn.listFlashcardReviewHistory(A)).some(r=>r.flashcardId===a.card&&r.outcome==="good")).toBe(true);
+    expect((await learn.listQuizAttemptHistory(B)).some(row=>row.id===result.attemptId)).toBe(false);
+    expect((await learn.listFlashcardReviewHistory(B)).some(row=>row.flashcardId===a.card)).toBe(false);
+  });
+
   it("research briefs, sources and exports", async () => {
     await expect(research.getResearchBrief(B, a.brief)).rejects.toThrow(notFound);
     await expect(research.addResearchSource(B, a.brief, { title: "x" })).rejects.toThrow(notFound);

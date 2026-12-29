@@ -4,7 +4,8 @@ import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
 import { validateFlashcards, validateQuizQuestions } from "./security/aiJson";
 import { wrapUntrusted } from "./security/promptSafety";
-import { requireReadableDocumentText, selectPageRange } from "../shared/documentIntegrity";
+import { requireReadableDocumentText } from "../shared/documentIntegrity";
+import { selectDocumentScope } from "./documentStudy";
 
 function dbOrThrow<T>(db: T | null): T { if (!db) throw new Error("The database connection is not available."); return db; }
 function text(value: unknown) { return typeof value === "string" ? value : ""; }
@@ -16,46 +17,13 @@ async function studySource(userId: number, topic: string, documentId?: number, s
   if (!document[0]) throw new Error("The selected PDF document could not be found.");
 
   const cleanDocName = document[0].originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim();
-  const isWhole = scopeType === "document" || !scopeLabel;
-  const cleanScope = isWhole ? "Complete Document" : scopeLabel;
+  const cleanScope = scopeType === "document" ? "Complete Document" : scopeLabel ?? "";
+  const rawText = (document[0].extractedText || "").trim();
+  requireReadableDocumentText(rawText);
+  const scopedText=selectDocumentScope(rawText,scopeType ?? "topic",cleanScope);
+  if(scopedText.length>14000) throw new Error("Select a smaller page range to create practice from all the selected content.");
+  return `STRICT SOURCE BOUNDING: Generate questions ONLY from the exact selected source below. Do not use outside subject knowledge.\nDocument: ${cleanDocName}\nRequested scope: ${cleanScope}\n\n${wrapUntrusted(scopedText,"DOCUMENT")}`;
 
-  let text = (document[0].extractedText || "").trim();
-  if (!text || text.length < 100) {
-    let chunks = await db.select()
-      .from(documentChunks)
-      .where(and(eq(documentChunks.documentId, documentId), eq(documentChunks.userId, userId)))
-      .orderBy(asc(documentChunks.chunkIndex))
-      .limit(45);
-    text = chunks.map(chunk => chunk.content).join("\n\n").trim();
-  }
-
-  let cleanRealText = text
-    .replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "")
-    .trim();
-
-  requireReadableDocumentText(cleanRealText);
-  if (!isWhole && scopeLabel) {
-    if (scopeType === "range") cleanRealText = selectPageRange(cleanRealText, scopeLabel);
-    else {
-      const label = scopeLabel.trim().toLowerCase();
-      const paragraphs = cleanRealText.split(/\n{2,}/);
-      const matches = paragraphs.filter(paragraph => paragraph.toLowerCase().includes(label));
-      if (!matches.length) throw new Error("The requested focus was not found in the selected document. Choose words from its heading or use Complete Document.");
-      cleanRealText = matches.join("\n\n");
-    }
-  }
-  requireReadableDocumentText(cleanRealText);
-  let sampledText = cleanRealText;
-  if (cleanRealText.length > 10000) {
-    const mid = Math.floor(cleanRealText.length / 2);
-    sampledText = [
-      cleanRealText.slice(0, 3800),
-      cleanRealText.slice(Math.max(0, mid - 1700), mid + 1700),
-      cleanRealText.slice(-3000),
-    ].join("\n\n---\n\n");
-  }
-
-  return `STRICT SOURCE BOUNDING: Generate questions ONLY from this exact document. Do NOT use any other topic or outside subject.\nDocument: ${document[0].originalName} (${cleanDocName})\nRequested scope: ${cleanScope}\n\n${wrapUntrusted(sampledText, "DOCUMENT")}`;
 }
 
 export function normalizeQuizQuestions(raw: unknown) {
@@ -198,11 +166,17 @@ export async function getQuiz(userId: number, quizId: number) {
 }
 
 export async function submitQuiz(userId: number, quizId: number, answers: Array<{ questionId: number; answer: string }>) {
-  const loaded = await getQuiz(userId, quizId); const db = dbOrThrow(await getDb()); const map = new Map(answers.map(answer => [answer.questionId, answer.answer.trim().toLowerCase()]));
-  const score = loaded.questions.reduce((total, question) => total + (map.get(question.id) === question.correctAnswer.trim().toLowerCase() ? 1 : 0), 0);
-  const inserted = await db.insert(quizAttempts).values({ quizId, userId, score, totalQuestions: loaded.questions.length }); const attemptId = Number(inserted[0].insertId);
-  for (const question of loaded.questions) { const answer = map.get(question.id) ?? ""; await db.insert(attemptAnswers).values({ attemptId, questionId: question.id, answer, isCorrect: answer === question.correctAnswer.trim().toLowerCase() }); }
-  return { score, totalQuestions: loaded.questions.length, questions: loaded.questions };
+  const loaded = await getQuiz(userId, quizId);
+  const db = dbOrThrow(await getDb());
+  const map = new Map(answers.map(a => [a.questionId, a.answer.trim().toLowerCase()]));
+  const score = loaded.questions.reduce((total,q) => total + (map.get(q.id) === q.correctAnswer.trim().toLowerCase() ? 1 : 0),0);
+  const attemptId = await db.transaction(async tx => {
+    const inserted=await tx.insert(quizAttempts).values({quizId,userId,score,totalQuestions:loaded.questions.length});
+    const id=Number(inserted[0].insertId);
+    await tx.insert(attemptAnswers).values(loaded.questions.map(q=>({attemptId:id,questionId:q.id,answer:map.get(q.id)??"",isCorrect:map.get(q.id)===q.correctAnswer.trim().toLowerCase()})));
+    return id;
+  });
+  return {attemptId, score,totalQuestions:loaded.questions.length,questions:loaded.questions};
 }
 
 export async function generateFlashcards(userId: number, input: { topic: string; subjectId?: number | null; documentId?: number | null; scopeType?: "topic" | "chapter" | "section" | "range" | "document"; scopeLabel?: string }) {
@@ -249,5 +223,5 @@ export async function generateFlashcards(userId: number, input: { topic: string;
 
 export async function listFlashcards(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcards).where(eq(flashcards.userId, userId)).orderBy(desc(flashcards.createdAt), desc(flashcards.id)); }
 export async function reviewFlashcard(userId: number, flashcardId: number, outcome: "again" | "hard" | "good" | "easy") { const db = dbOrThrow(await getDb()); const card = await db.select({ id: flashcards.id }).from(flashcards).where(and(eq(flashcards.id, flashcardId), eq(flashcards.userId, userId))).limit(1); if (!card[0]) throw new Error("Flashcard not found."); await db.insert(flashcardReviews).values({ flashcardId, userId, outcome }); return { success: true } as const; }
-export async function listQuizAttemptHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(quizAttempts).where(eq(quizAttempts.userId, userId)).orderBy(asc(quizAttempts.completedAt)); }
-export async function listFlashcardReviewHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcardReviews).where(eq(flashcardReviews.userId, userId)).orderBy(asc(flashcardReviews.reviewedAt)); }
+export async function listQuizAttemptHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(quizAttempts).where(eq(quizAttempts.userId, userId)).orderBy(asc(quizAttempts.completedAt), asc(quizAttempts.id)); }
+export async function listFlashcardReviewHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcardReviews).where(eq(flashcardReviews.userId, userId)).orderBy(asc(flashcardReviews.reviewedAt), asc(flashcardReviews.id)); }

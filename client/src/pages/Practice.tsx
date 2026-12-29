@@ -2,6 +2,7 @@ import { AppLoading, AuthError, StudentAppShell } from "@/components/StudentAppS
 import { MathRenderer } from "@/components/MathRenderer";
 import { AiSynthesisLoader } from "@/components/MicroInteractions";
 import { PracticeHistory } from "@/components/PracticeHistory";
+import { latestReviews, nextReviewAt } from "../../../shared/practiceSchedule";
 import { useSupabaseAuth } from "@/contexts/SupabaseAuthContext";
 import { trpc } from "@/lib/trpc";
 import { motion } from "framer-motion";
@@ -46,7 +47,14 @@ export default function Practice() {
   const [error, setError] = useState<string | null>(null);
 
   const cards = trpc.flashcards.list.useQuery(undefined, { enabled: Boolean(user) });
-  const visibleCards = newDeckIds ? (cards.data ?? []).filter(card => newDeckIds.includes(card.id)) : (cards.data ?? []);
+  const reviews = trpc.flashcards.reviews.useQuery(undefined,{enabled:Boolean(user)});
+  const recentReviews = useMemo(()=>latestReviews(reviews.data??[]),[reviews.data]);
+  const [dueOnly,setDueOnly]=useState(false);
+  const [now,setNow]=useState(()=>Date.now());
+  useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),60_000);return ()=>window.clearInterval(timer);},[]);
+  const baseCards = newDeckIds ? (cards.data ?? []).filter(card => newDeckIds.includes(card.id)) : (cards.data ?? []);
+  const dueCards=baseCards.filter(card=>{const last=recentReviews.get(card.id);return !last||nextReviewAt(last)<=now;});
+  const visibleCards=dueOnly?dueCards:baseCards;
   const subjects = trpc.academic.listSubjects.useQuery(undefined, {
     enabled: Boolean(user),
   });
@@ -62,8 +70,10 @@ export default function Practice() {
     onError: caught => setError(caught.message),
   });
   const submitQuiz = trpc.quizzes.submit.useMutation({
-    onSuccess: data =>
-      setResult({ score: data.score, totalQuestions: data.totalQuestions }),
+    onSuccess: async data => {
+      setResult({ score: data.score, totalQuestions: data.totalQuestions });
+      await utils.quizzes.attempts.invalidate();
+    },
     onError: caught => setError(caught.message),
   });
   const generateCards = trpc.flashcards.generate.useMutation({
@@ -71,15 +81,19 @@ export default function Practice() {
       utils.flashcards.list.setData(undefined, old => [...newCards, ...(old ?? []).filter(card => !newCards.some(created => created.id === card.id))]);
       utils.flashcards.list.invalidate();
       setNewDeckIds(newCards.map(card => card.id));
+      setDueOnly(false);
       setCardIndex(0);
       setRevealed(false);
     },
     onError: caught => setError(caught.message),
   });
   const review = trpc.flashcards.review.useMutation({
-    onSuccess: () => {
+    onError: caught => setError(caught.message),
+    onSuccess: async () => {
+      await utils.flashcards.reviews.invalidate();
+      setNow(Date.now());
       setCardIndex(index =>
-        Math.min(index + 1, Math.max(0, visibleCards.length - 1))
+        Math.min(index + (dueOnly ? 0 : 1), Math.max(0, visibleCards.length - 1))
       );
       setRevealed(false);
     },
@@ -168,7 +182,7 @@ export default function Practice() {
   }
 
   function submitAnswers() {
-    if (!quiz) return;
+    if (!quiz || submitQuiz.isPending || result) return;
     submitQuiz.mutate({
       quizId: quiz.quiz.id,
       answers: Object.entries(answers).map(([questionId, answer]) => ({
@@ -178,7 +192,7 @@ export default function Practice() {
     });
   }
 
-  const activeCard = visibleCards[cardIndex];
+  const activeCard = visibleCards[Math.min(cardIndex,Math.max(0,visibleCards.length-1))];
 
   return (
     <StudentAppShell>
@@ -475,7 +489,7 @@ export default function Practice() {
                 <button
                   onClick={submitAnswers}
                   disabled={
-                    submitQuiz.isPending ||
+                    submitQuiz.isPending || Boolean(result) ||
                     Object.keys(answers).length !== quiz.questions.length
                   }
                   className="mt-7 h-11 rounded-full bg-[#724060] px-7 text-[13px] font-bold text-white shadow-md transition hover:bg-[#5b324c] disabled:opacity-50"
@@ -506,6 +520,11 @@ export default function Practice() {
         {/* FLASHCARDS TAB — Bencho 3D Card Stack */}
         {tab === "flashcards" && (
           <section className="mt-5">
+            <div className="mb-3 flex flex-wrap gap-2 text-xs text-[#724060]">
+              <button type="button" disabled={reviews.isLoading || reviews.isError} className="rounded-full border bg-white px-3 py-2" onClick={()=>{setDueOnly(false);setCardIndex(0);setRevealed(false);}}>All cards</button>
+              <button type="button" disabled={reviews.isLoading || reviews.isError} className="rounded-full border bg-white px-3 py-2" onClick={()=>{setDueOnly(true);setCardIndex(0);setRevealed(false);}}>Due for review ({reviews.isSuccess ? dueCards.length : "…" })</button>
+              {dueOnly && !activeCard && reviews.isSuccess && <p>All cards in this deck are reviewed for now.</p>}
+            </div>
             {cards.isError ? (
               <div role="alert" className="rounded-[26px] bg-white p-8 text-sm text-[#724060]">Could not load flashcards. <button className="underline" onClick={() => cards.refetch()}>Retry</button></div>
             ) : cards.isLoading ? (
@@ -516,11 +535,12 @@ export default function Practice() {
               <div className="rounded-[28px] border border-[#724060]/12 bg-white p-4 sm:p-8 shadow-[0_14px_34px_rgba(114,64,96,0.08)]">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[#724060]">
                   <span className="font-bold text-[#2D1826]">
-                    Card {cardIndex + 1} of {visibleCards.length}
+                    Card {Math.min(cardIndex+1,visibleCards.length)} of {visibleCards.length}
                   </span>
-                  {newDeckIds ? <button className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]" onClick={() => { setNewDeckIds(null); setCardIndex(0); setRevealed(false); }}>Show all saved cards</button> : <span className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]">All saved cards</span>}
+                  {newDeckIds ? <button className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]" onClick={() => { setNewDeckIds(null); setDueOnly(false); setCardIndex(0); setRevealed(false); }}>Show all saved cards</button> : <span className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]">All saved cards</span>}
                 </div>
 
+                {recentReviews.get(activeCard.id) && <p className="mt-2 text-xs text-[#724060]">Next review: {new Date(nextReviewAt(recentReviews.get(activeCard.id)!)).toLocaleString()}</p>}
                 {/* Bencho 3D Layered Card Stack */}
                 <div className="relative mx-auto mt-5 sm:mt-6 max-w-2xl pb-6">
                   <div className="pointer-events-none absolute inset-x-6 sm:inset-x-10 -bottom-1 h-44 sm:h-48 rounded-[26px] bg-[#522943] opacity-75 shadow-md" />
@@ -561,6 +581,7 @@ export default function Practice() {
                   ).map(([outcome, label, tone]) => (
                     <button
                       key={outcome}
+                      disabled={review.isPending}
                       onClick={() =>
                         review.mutate({ flashcardId: activeCard.id, outcome })
                       }
