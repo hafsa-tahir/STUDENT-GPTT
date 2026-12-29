@@ -1,4 +1,5 @@
 import {describe,it,expect} from "vitest";
+import {balanceQuizOptions} from "./aiJson";
 import {indexedPages,selectPageRange} from "../../shared/documentIntegrity";
 import {selectDocumentScope,studyUnits,selectQuestionEvidence,groundedAnswer} from "../documentStudy";
 import {normalizeResearchReferences,validateReferenceMarkers} from "../researchReferences";
@@ -62,5 +63,22 @@ describe("progress and research evidence",()=>{
     expect(refs).toEqual([{id:"R1",title:"Network standards",url:"https://doi.org/10.1234/example",evidence:"Study results."}]);
     expect(validateReferenceMarkers("Claim [R1]",refs)).toBe(true);
     expect(validateReferenceMarkers("Claim [R2]",refs)).toBe(false);
+  });
+});
+
+describe("quiz option ordering",()=>{
+  it("distributes correct options across all four positions per block and preserves grading",()=>{
+    const source=Array.from({length:9},(_,i)=>({prompt:`Question ${i}`,options:["Correct","Wrong 1","Wrong 2","Wrong 3"],correctAnswer:"Correct",explanation:"Correct is supported by the lecture."}));
+    const result=balanceQuizOptions(source);
+    for(const question of result){
+      expect(question.options.slice().sort()).toEqual(source[0].options.slice().sort());
+      expect(question.correctAnswer).toBe("Correct");
+    }
+    for(let i=0;i<8;i+=4)expect(new Set(result.slice(i,i+4).map(q=>q.options.indexOf(q.correctAnswer))).size).toBe(4);
+    expect(source.every(q=>q.options[0]==="Correct")).toBe(true);
+  });
+  it("does not reorder options that explicitly depend on their position",()=>{
+    const source=[{prompt:"Which claims apply?",options:["One","Two","Both A and B","None of the above"],correctAnswer:"Both A and B",explanation:"Both claims apply."}];
+    expect(balanceQuizOptions(source)).toEqual(source);
   });
 });

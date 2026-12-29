@@ -2,7 +2,7 @@ import { and, asc, desc, eq } from "drizzle-orm";
 import { attemptAnswers, documentChunks, documents, flashcardReviews, flashcards, quizAttempts, quizQuestions, quizzes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
-import { validateFlashcards, validateQuizQuestions } from "./security/aiJson";
+import { balanceQuizOptions, validateFlashcards, validateQuizQuestions } from "./security/aiJson";
 import { wrapUntrusted } from "./security/promptSafety";
 import { requireReadableDocumentText } from "../shared/documentIntegrity";
 import { selectDocumentScope } from "./documentStudy";
@@ -110,7 +110,7 @@ export async function generateQuiz(userId: number, input: { title: string; topic
     const needed = Math.min(5, count - questions.length);
     const existingPrompts = questions.map(q => q.prompt).join(" | ");
     const avoidClause = existingPrompts ? `\nDo NOT repeat these questions: ${existingPrompts}` : "";
-    const sysPrompt = `You are a rigorous university exam author. Create EXACTLY ${needed} multiple-choice quiz questions ${input.documentId ? "from the attached source text only" : "about the supplied topic using accurate subject knowledge"}. Do not introduce unrelated subjects. Return valid JSON only: {"questions":[{"prompt":"Question text","options":["Option A text","Option B text","Option C text","Option D text"],"correctAnswer":"Option A text","explanation":"Specific reason why this is correct"}]}. Every option must be distinct. Return EXACTLY ${needed} complete items, no markdown fences or placeholder text.`;
+    const sysPrompt = `You are a rigorous university exam author. Create EXACTLY ${needed} multiple-choice quiz questions ${input.documentId ? "from the attached source text only" : "about the supplied topic using accurate subject knowledge"}. Do not introduce unrelated subjects. Return valid JSON only: {"questions":[{"prompt":"Question text","options":["Option A text","Option B text","Option C text","Option D text"],"correctAnswer":"Option A text","explanation":"Specific reason why this is correct"}]}. Every option must be distinct and independently meaningful; do not refer to option letters, positions, or all/none of the above. The correct answer may be at any position. Explain using the actual answer text, not its letter. Return EXACTLY ${needed} complete items, no markdown fences or placeholder text.`;
     const usrPrompt = `Difficulty: ${input.difficulty}\nRequested ${input.scopeType ?? "topic"}: ${scope}\nREQUIRED QUESTION COUNT: Generate EXACTLY ${needed} multiple-choice questions strictly from the study source below.${avoidClause}\n\n${source}`;
 
     try {
@@ -151,7 +151,7 @@ export async function generateQuiz(userId: number, input: { title: string; topic
   const quizId = await db.transaction(async tx => {
     const inserted = await tx.insert(quizzes).values({ userId, subjectId: effectiveSubjectId ?? null, documentId: input.documentId ?? null, title: input.title, difficulty: input.difficulty, sourceType: input.documentId ? "document" : "topic" });
     const id = Number(inserted[0].insertId);
-    await tx.insert(quizQuestions).values(questions.map((question, position) => ({
+    await tx.insert(quizQuestions).values(balanceQuizOptions(questions).map((question, position) => ({
       quizId: id, position, questionType: "multiple_choice" as const, prompt: question.prompt, options: question.options, correctAnswer: question.correctAnswer, explanation: question.explanation
     })));
     return id;

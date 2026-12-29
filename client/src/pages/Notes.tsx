@@ -394,7 +394,11 @@ export default function Notes() {
     : "Academic Study Material";
 
   const isWhole = Boolean(selectedDocObj) && scopeType === "document";
-  const effectiveScopeLabel = isWhole ? "Complete Document" : scopeLabel.trim();
+  const bareScope = scopeLabel.trim();
+  const numericScope = Boolean(selectedDocObj) && scopeType !== "topic" && /^\d$/.test(bareScope);
+  const effectiveScopeLabel = isWhole ? "Complete Document" : numericScope
+    ? scopeType === "range" ? `${bareScope}-${bareScope}` : `${scopeType} ${bareScope}`
+    : bareScope;
   const canGenerate = Boolean(isWhole || effectiveScopeLabel.length >= 2)
     && (!documentId || Boolean(selectedDocObj));
 

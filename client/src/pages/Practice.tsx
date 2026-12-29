@@ -131,7 +131,7 @@ export default function Practice() {
       setError("Enter a topic or choose an available document.");
       return;
     }
-    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2) {
+    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2 && !(scopeType !== "topic" && /^\d$/.test(scopeLabel.trim()))) {
       setError("Enter a chapter, section, page range or topic to focus on.");
       return;
     }
@@ -165,7 +165,7 @@ export default function Practice() {
       setError("Enter a topic or choose an available document.");
       return;
     }
-    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2) {
+    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2 && !(scopeType !== "topic" && /^\d$/.test(scopeLabel.trim()))) {
       setError("Enter a chapter, section, page range or topic to focus on.");
       return;
     }
@@ -576,7 +576,7 @@ export default function Practice() {
                       ["again", "Again", "bg-rose-50 text-rose-700 border-rose-200"],
                       ["hard", "Hard", "bg-[#FDF3F3] text-[#724060] border-[#F8E7E7]"],
                       ["good", "Good", "bg-[#F8E7E7] text-[#2D1826] border-[#724060]/20"],
-                      ["easy", "Easy ✓", "bg-[#724060] text-white border-[#724060]"],
+                      ["easy", "Easy", "bg-[#724060] text-white border-[#724060]"],
                     ] as const
                   ).map(([outcome, label, tone]) => (
                     <button
@@ -587,7 +587,7 @@ export default function Practice() {
                       }
                       className={`h-10 rounded-full border text-[12.5px] font-bold transition hover:scale-[1.02] ${tone}`}
                     >
-                      {label}
+                      {label}{recentReviews.get(activeCard.id)?.outcome === outcome ? " ✓" : ""}
                     </button>
                   ))}
                 </div>
