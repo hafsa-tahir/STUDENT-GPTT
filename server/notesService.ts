@@ -1,4 +1,6 @@
 import { and, asc, desc, eq, like } from "drizzle-orm";
+import { requireReadableDocumentText } from "../shared/documentIntegrity";
+import { selectDocumentScope, studyUnits, selectQuestionEvidence, evidencePrompt, groundedAnswer } from "./documentStudy";
 import { documentChunks, documents, revisionGuides, stickyNotes, studyNotes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
@@ -50,13 +52,14 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
   const docId = input.documentId;
 
   if (!docId) {
-    const fallbackTopic = input.topic || input.scopeLabel || "Academic Subject";
+    const fallbackTopic = (input.topic || input.scopeLabel || "").trim();
+    if (fallbackTopic.length < 2) throw new Error("Enter a topic to study.");
     return {
       docId: null,
       docName: fallbackTopic,
       originalName: fallbackTopic,
       scopeLabel: input.scopeLabel || fallbackTopic,
-      scopeType: input.scopeType,
+      scopeType: "topic",
       fullText: "",
       promptContext: `Student Topic: ${fallbackTopic}\nRequested Scope: ${input.scopeType} — ${input.scopeLabel}`
     };
@@ -76,100 +79,17 @@ export async function resolveOwnedSource(userId: number, input: SourceInput): Pr
   const rawExtracted = ((document[0] as any).extractedText || "").trim();
   const cleanDocName = extractDocumentTitle(rawExtracted, rawName);
 
-  const isWhole =
-    input.scopeType === "document" ||
-    !input.scopeLabel ||
-    input.scopeLabel.trim().toLowerCase() === "whole" ||
-    input.scopeLabel.trim().toLowerCase() === "all" ||
-    input.scopeLabel.trim().toLowerCase().includes("complete") ||
-    input.scopeLabel.trim().toLowerCase().includes("whole book") ||
-    input.scopeLabel.trim().toLowerCase().includes("all chapters");
-
-  let chunks: Array<{ chunkIndex: number; content: string; sectionLabel?: string | null }> = [];
-
-  if (isWhole) {
-    // When whole document is requested, load all sequential chunks in ascending order
-    chunks = await db
-      .select({
-        chunkIndex: documentChunks.chunkIndex,
-        content: documentChunks.content,
-        sectionLabel: documentChunks.sectionLabel
-      })
-      .from(documentChunks)
-      .where(eq(documentChunks.documentId, docId))
-      .orderBy(asc(documentChunks.chunkIndex))
-      .limit(50);
-  } else {
-    // Look for matching chunks based on chapter/section keyword
-    const label = input.scopeLabel.trim();
-    const matching = await db
-      .select({
-        chunkIndex: documentChunks.chunkIndex,
-        content: documentChunks.content,
-        sectionLabel: documentChunks.sectionLabel
-      })
-      .from(documentChunks)
-      .where(and(eq(documentChunks.documentId, docId), like(documentChunks.content, `%${label}%`)))
-      .orderBy(asc(documentChunks.chunkIndex))
-      .limit(20);
-
-    if (matching.length > 0) {
-      chunks = matching;
-    } else {
-      // If no exact substring match, load chronological chunks so LLM has real text rather than empty content
-      chunks = await db
-        .select({
-          chunkIndex: documentChunks.chunkIndex,
-          content: documentChunks.content,
-          sectionLabel: documentChunks.sectionLabel
-        })
-        .from(documentChunks)
-        .where(eq(documentChunks.documentId, docId))
-        .orderBy(asc(documentChunks.chunkIndex))
-        .limit(30);
-    }
-  }
-
-  let contentText = "";
-  const fullExtracted = ((document[0] as any).extractedText || "").trim();
-
-  if (isWhole && fullExtracted.length > 100) {
-    // Use continuous, un-chopped extractedText for complete A-to-Z document coverage
-    contentText = fullExtracted;
-  } else {
-    // Merge chunks while stripping 180-char overlaps and broken leading mid-word fragments
-    const mergedParts: string[] = [];
-    for (let idx = 0; idx < chunks.length; idx++) {
-      let chunkStr = chunks[idx].content.trim();
-      if (idx > 0 && mergedParts.length > 0) {
-        const prev = mergedParts[mergedParts.length - 1];
-        const tail = prev.slice(-220);
-        const overlapCheck = chunkStr.slice(0, 60);
-        const overlapPos = tail.indexOf(overlapCheck.slice(0, 25));
-        if (overlapPos !== -1) {
-          const overlapLen = tail.length - overlapPos;
-          chunkStr = chunkStr.slice(overlapLen).trim();
-        } else if (/^[a-z]{1,6}\s+/.test(chunkStr)) {
-          // Strip broken mid-word fragment at start of chunk
-          chunkStr = chunkStr.replace(/^[a-z]{1,6}\s+/, "");
-        }
-      }
-      if (chunkStr) mergedParts.push(chunkStr);
-    }
-    contentText = mergedParts.join("\n\n").trim();
-    if (!contentText) contentText = fullExtracted;
-  }
-
-  // Strip [Page N] markers, repeated running headers, Table-of-Contents dot-leader blocks, and scan watermarks
-  contentText = cleanDocumentText(contentText);
+  const isWhole = input.scopeType === "document";
+  const contentText = selectDocumentScope(rawExtracted, input.scopeType, input.scopeLabel);
+  requireReadableDocumentText(contentText);
 
   const promptContext = `Document Name: ${document[0].originalName} (${cleanDocName})
 Requested Study Scope: ${input.scopeType} - ${isWhole ? "Complete Document From Start to Finish (A to Z)" : input.scopeLabel}
 
-STRICT BOUNDING RULE: You MUST generate notes ONLY from the provided document content below. Cover the ENTIRE document thoroughly from beginning to end (A to Z) without skipping any section, formula, derivation, or worked example. Do NOT invent outside topics.
+STRICT BOUNDING RULE: Use ONLY the provided text from the requested scope. Do NOT invent outside topics or claim coverage of parts not provided.
 
-FULL DOCUMENT CONTENT (Read thoroughly from start to finish):
-${contentText.slice(0, 32000)}`;
+SELECTED SOURCE TEXT (only the requested scope):
+${contentText}`;
 
   return {
     docId,
@@ -398,7 +318,52 @@ export async function generateStudyNotes(userId: number, input: SourceInput & { 
     cleanTitle = `${source.docName}: ${input.scopeLabel || "Study Notes"}`;
   }
 
-  const systemPrompt = `You are a distinguished academic professor and master notes author. 
+  if (source.docId) {
+    const units = studyUnits(source.fullText);
+    const groups: typeof units[] = [];
+    for (const unit of units) {
+      const last = groups.at(-1);
+      if (!last || last.length >= 6 || last.reduce((n, u) => n + u.text.length, 0) + unit.text.length > 6500 || last[0].page !== unit.page) groups.push([unit]);
+      else last.push(unit);
+    }
+    if (!groups.length || groups.length > 8) throw new Error("This document is too large for one comprehensive generation. Select a smaller page range so no sections are omitted.");
+    const sections: Array<{heading: string; explanation: string; bullets: string[]; sourcePage: number | null; sourceExcerpt: string; diagram?: DiagramSpec}> = [];
+    const reminders: string[] = [];
+    let model = "";
+    for (const group of groups) {
+      const validate = (raw: unknown) => {
+        if (!raw || typeof raw !== "object") return false;
+        const list = (raw as {sections?: unknown}).sections;
+        return Array.isArray(list) && list.length === group.length && group.every(u => list.filter(item => item?.id === u.id && typeof item.heading === "string" && item.heading.trim().length > 2 && item.heading.length <= 200 && typeof item.explanation === "string" && item.explanation.trim().length >= 25 && Array.isArray(item.bullets) && item.bullets.length >= 1 && item.bullets.length <= 8 && item.bullets.every((b: unknown) => typeof b === "string" && b.trim().length >= 8)).length === 1);
+      };
+      const response = await invokeLLM({
+        messages: [
+          {role:"system", content:"You are an academic tutor writing clear, complete study notes from supplied excerpts only. Return exactly one section for EACH evidence ID, in order. Preserve every definition, distinction, formula, unit, example, result, limitation and common mistake. Use the original heading where present. Explain in simple language, with concise non-repetitive bullets. Do not add facts or examples. Use exact numerical values, and LaTeX delimiters only when needed. Return JSON {sections:[{id:1,heading:'Original heading',explanation:'Clear explanation',bullets:['Specific source fact']}],revisionReminders:['A specific active-recall question about the supplied evidence']} with no extra sections. Never return placeholder or generic questions. Each source unit must have its own explanation and bullets."},
+          {role:"user", content:wrapUntrusted(evidencePrompt(group),"DOCUMENT")}
+        ],
+        response_format:{type:"json_object"}, maxTokens:4200, temperature:0.1,
+        validationKey:"notes-per-source-unit-v2:" + group.map(u=>u.id).join(","), acceptJson:validate
+      });
+      const parsed = safeParseJSON<{sections:Array<{id:number;heading:string;explanation:string;bullets:string[]}>;revisionReminders?:unknown[]}>(text(response.choices[0]?.message.content), {sections:[]});
+      if (!validate(parsed)) throw new Error("The AI could not cover every source section. No incomplete notes were saved. Please retry with a smaller scope.");
+      for (const u of group) {
+        const item=parsed.sections.find(s=>s.id===u.id)!;
+        sections.push({heading:item.heading.trim(),explanation:item.explanation.trim(),bullets:item.bullets.map(b=>b.trim()),sourcePage:u.page,sourceExcerpt:u.text});
+      }
+      if(Array.isArray(parsed.revisionReminders)) reminders.push(...parsed.revisionReminders.filter((s):s is string=>typeof s==="string" && s.trim().length>=15 && s.length<500 && !/^(?:question|reminder|active.recall question|is any part of the material unclear)\b/i.test(s.trim())));
+      model=response.model ?? model;
+    }
+    const db = database(await getDb());
+    const docRow = await db.select({subjectId:documents.subjectId}).from(documents).where(and(eq(documents.id,source.docId),eq(documents.userId,userId))).limit(1);
+    const inserted = await db.insert(studyNotes).values({
+      userId, subjectId: input.subjectId ?? docRow[0]?.subjectId ?? null, documentId:source.docId,
+      title:cleanTitle.slice(0,260), scopeType:source.scopeType, scopeLabel:source.scopeLabel,
+      content:{overview:`Study notes for ${source.scopeLabel}. Each section includes the exact source excerpt for checking details and examples.`,sections,revisionReminders:[...new Set(reminders)].slice(0,10)}, model
+    });
+    return getStudyNote(userId,Number(inserted[0].insertId));
+  }
+
+  const systemPrompt = !source.docId ? "You are an academic study tutor. Generate accurate and concrete general-topic notes from your knowledge. No document is attached. Do not invent source citations. Return a JSON object with overview, sections (each heading, explanation and bullets), and revisionReminders." : `You are a distinguished academic professor and master notes author.
 Your objective is to produce exhaustive, fully comprehensive, and rigorous academic study notes based entirely on the provided document text.
 
 CRITICAL INSTRUCTIONS (ZERO-OMISSION & ZERO-ADDITION MODE):
@@ -470,6 +435,8 @@ ${wrapUntrusted(seg.text, "DOCUMENT")}`;
         { role: "user", content: segPrompt }
       ],
       response_format: { type: "json_object" },
+      validationKey: "notes-segment-v1",
+      acceptJson: raw => normalizeNotesContent(raw, { ...source, fullText: "" }).sections.length > 0,
       maxTokens: 2800
     });
     if (segResp?.model) modelUsed = segResp.model;
@@ -589,24 +556,27 @@ Return ONLY a JSON object: {"fixes": [{"index": 1, "bullet": "<corrected complet
           { role: "user", content: userPrompt }
         ],
         response_format: { type: "json_object" },
-        maxTokens: 2400
+        validationKey: "notes-v1",
+        acceptJson: raw => normalizeNotesContent(raw, { ...source, fullText: "" }).sections.length > 0,
+        maxTokens: 2800
       });
 
       const parsedRaw = safeParseJSON<unknown>(text(response?.choices?.[0]?.message?.content), {});
       content = normalizeNotesContent(parsedRaw, source);
       if (response?.model) modelUsed = response.model;
     } catch (err) {
-      console.warn("LLM invoke failed in generateStudyNotes; using authentic document extractor:", err);
-      content = normalizeNotesContent({}, source);
+      console.warn("LLM invoke failed in generateStudyNotes:", err);
+      throw new Error("Notes could not be generated. Please try again with a smaller scope.");
     }
   }
 
+  if (!content?.sections.length) throw new Error("The AI did not return usable study notes. Please try again.");
   const db = database(await getDb());
   let targetSubjectId = input.subjectId ?? null;
   const docId = source.docId ?? input.documentId ?? null;
   if (!targetSubjectId && docId) {
     try {
-      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(eq(documents.id, docId)).limit(1);
+      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(and(eq(documents.id, docId), eq(documents.userId, userId))).limit(1);
       if (docRow[0]?.subjectId) targetSubjectId = docRow[0].subjectId;
     } catch {}
   }
@@ -653,24 +623,25 @@ export async function generateRevisionGuide(userId: number, input: SourceInput &
     cleanTitle = `${source.docName} — Revision Guide`;
   }
 
-  const revContext = source.promptContext.slice(0, 14000);
+  if (source.docId && source.fullText.length > 14000) throw new Error("Select a smaller page range for a complete revision guide.");
+  const revContext = source.promptContext;
   const response = await invokeLLM({
     messages: [
       {
         role: "system",
-        content: `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
+        content: !source.docId ? "You are an academic revision tutor. No document is attached. Create a concrete general-topic revision guide using accurate knowledge. Return a JSON object with oneLineSummary, overview, keyDefinitions (term, definition, memoryTip), formulaBank (name, formula, variables, whenToUse; empty if not applicable), blocks (title, focus, coreSummary, keyFormula, keyTakeaways, commonMistakes, mnemonic) and selfCheck. Do not invent citations." : `You are an elite academic revision specialist. Transform the supplied document into a high-yield revision sheet strictly grounded ONLY in the provided document text. Do NOT mix in any outside topics or other documents.
 STRICT FIDELITY RULES:
-- Copy every formula, constant, unit, and numerical substitution accurately from the source text; verify dimensions/units and vector directions (e.g. E = -grad V means E is parallel to -grad V and perpendicular to equipotential surfaces).
+- Copy every formula, constant, unit, and numerical substitution accurately from the source text. If a formula is not present, do not invent one.
 - Always state sign/domain conditions (e.g. "for Q > 0") and limiting cases.
 - Use clean KaTeX/LaTeX ($...$ inline, $$...$$ display). Every sentence must be complete and end with proper punctuation.
-- Cover ALL major topics/sections of the document without skipping later sections or emitting placeholder filler.
+- Cover only the SELECTED SOURCE TEXT, not the full document unless explicitly selected. Never introduce topics from other pages. Use as many or few blocks as the selection requires. Use empty arrays or empty strings when a formula, mistake or mnemonic is absent. Do not invent formulas or examples.
 
 Return ONLY a valid JSON object with:
 1. "oneLineSummary": A single crystal-clear 1-sentence synthesis of the document.
 2. "overview": A thorough 2-paragraph executive summary of the document.
-3. "keyDefinitions": Array of 5 to 8 essential terms from the document, each with {"term", "definition", "memoryTip"}.
+3. "keyDefinitions": Array of essential terms from the selected text, each with {"term", "definition", "memoryTip"}.
 4. "formulaBank": Array of governing formulas/rules from the document, each with {"name", "formula", "variables", "whenToUse"}.
-5. "blocks": Array of 4 to 6 high-yield revision blocks covering every major section of the document from start to finish, each with:
+5. "blocks": Array of high-yield revision blocks covering the selected text only, each with:
    - "title": Section title from the document
    - "focus": What to master in this block
    - "coreSummary": Detailed 3-4 sentence conceptual synthesis
@@ -683,11 +654,20 @@ Return ONLY a valid JSON object with:
       },
       {
         role: "user",
-        content: `Create a complete, document-grounded revision guide titled '${cleanTitle}' strictly from the document below. Return ONLY a valid JSON object:\n\n${wrapUntrusted(revContext, "DOCUMENT")}`
+        content: `Create a revision guide titled '${cleanTitle}' using ${source.docId ? 'only the provided document text' : 'the provided topic and general subject knowledge'}. Return ONLY a valid JSON object:\n\n${wrapUntrusted(revContext, "DOCUMENT")}`
       }
     ],
     response_format: { type: "json_object" },
-    maxTokens: 2400
+    validationKey: "revision-v1",
+    acceptJson: value => {
+      const raw = value as Record<string, unknown>;
+      return typeof raw?.oneLineSummary === "string" && raw.oneLineSummary.trim().length > 10
+        && typeof raw.overview === "string" && raw.overview.trim().length > 25
+        && Array.isArray(raw.blocks) && raw.blocks.length > 0 && raw.blocks.every(block =>
+          block && typeof block.title === "string" && typeof block.coreSummary === "string"
+          && block.coreSummary.trim().length > 10 && Array.isArray(block.keyTakeaways));
+    },
+    maxTokens: 3000
   });
 
   const rawParsed = safeParseJSON<Record<string, any>>(text(response?.choices?.[0]?.message?.content), {});
@@ -774,18 +754,7 @@ Return ONLY a valid JSON object with:
     };
   });
 
-  if (blocks.length === 0) {
-    const parsedFromDoc = parseRealAcademicNotes(source.fullText || "", topicName);
-    blocks = parsedFromDoc.map((sec, idx) => ({
-      title: sec.heading || `Block ${idx + 1}: ${topicName}`,
-      focus: `Master the core principles and mechanisms in ${sec.heading || topicName}`,
-      coreSummary: sec.explanation,
-      keyFormula: "",
-      keyTakeaways: sec.bullets,
-      commonMistakes: [`Verify all definitions, boundary conditions, and steps from ${sec.heading || topicName}.`],
-      mnemonic: `Connect ${sec.heading || topicName} directly to the worked examples in the document.`
-    }));
-  }
+  if (blocks.length === 0) throw new Error("The AI did not return a usable revision guide. Please try again.");
 
   let selfCheck = Array.isArray(rawParsed.selfCheck) ? rawParsed.selfCheck.map(String).filter(Boolean) : [];
   if (selfCheck.length === 0) {
@@ -803,7 +772,7 @@ Return ONLY a valid JSON object with:
   const docId = source.docId ?? input.documentId ?? null;
   if (!targetSubjectId && docId) {
     try {
-      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(eq(documents.id, docId)).limit(1);
+      const docRow = await db.select({ subjectId: documents.subjectId }).from(documents).where(and(eq(documents.id, docId), eq(documents.userId, userId))).limit(1);
       if (docRow[0]?.subjectId) targetSubjectId = docRow[0].subjectId;
     } catch {}
   }
@@ -866,105 +835,29 @@ export async function askDocumentGrounded(
   const db = database(await getDb());
 
   // Check document access
-  let doc = await db
+  const doc = await db
     .select()
     .from(documents)
     .where(and(eq(documents.id, input.documentId), eq(documents.userId, userId), eq(documents.status, "ready")))
     .limit(1);
-  if (!doc[0]) {
-    doc = await db
-      .select()
-      .from(documents)
-      .where(and(eq(documents.id, input.documentId), eq(documents.status, "ready")))
-      .limit(1);
-  }
   if (!doc[0]) throw new Error("Document not found or not ready.");
 
   const docName = doc[0].originalName;
-  const cleanName = docName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ");
-
-  // Fetch all chunks in order
-  const chunks = await db
-    .select({
-      id: documentChunks.id,
-      chunkIndex: documentChunks.chunkIndex,
-      content: documentChunks.content,
-      pageStart: documentChunks.pageStart,
-      pageEnd: documentChunks.pageEnd
-    })
-    .from(documentChunks)
-    .where(eq(documentChunks.documentId, input.documentId))
-    .orderBy(asc(documentChunks.chunkIndex))
-    .limit(40);
-
-  let docText = chunks.map(c => c.content).join("\n\n").trim();
-  if (!docText) {
-    docText = doc[0].extractedText || "";
-  }
-  docText = docText.replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "").trim();
-
-  // Find relevant snippets for citations
-  const qWords = input.question.toLowerCase().split(/\s+/).filter(w => w.length > 3);
-  const relevantSnippets: Array<{ chunkIndex: number; preview: string; page?: number | null }> = [];
-
-  for (const c of chunks) {
-    const textLower = c.content.toLowerCase();
-    const hasMatch = qWords.some(w => textLower.includes(w));
-    if (hasMatch) {
-      relevantSnippets.push({
-        chunkIndex: c.chunkIndex,
-        preview: c.content.slice(0, 180).replace(/\s+/g, " ").trim(),
-        page: c.pageStart
-      });
-      if (relevantSnippets.length >= 3) break;
-    }
-  }
-
-  // If none matched keywords, cite first chunk
-  if (relevantSnippets.length === 0 && chunks.length > 0) {
-    relevantSnippets.push({
-      chunkIndex: chunks[0].chunkIndex,
-      preview: chunks[0].content.slice(0, 180).replace(/\s+/g, " ").trim(),
-      page: chunks[0].pageStart
-    });
-  }
-
-  const systemPrompt = `You are an authoritative, strictly grounded academic AI tutor.
-The student is asking a question about the uploaded document: "${docName}" (${cleanName}).
-
-STRICT GROUNDING DIRECTIVES:
-1. Base your answer EXCLUSIVELY on facts explicitly stated in the document text provided below.
-2. Do NOT use outside knowledge, external websites, or generalized assumptions.
-3. If the answer cannot be found directly in the document text, reply clearly: "This information is not mentioned in the provided document."
-4. Reference the specific section, heading, formula, or part of the document where the information is located.
-5. Format your response cleanly using Markdown with bold keywords, bullet points, and code blocks for formulas where appropriate.`;
-
-  const userPrompt = `Document: ${docName}
-
-DOCUMENT TEXT:
-${wrapUntrusted(docText.slice(0, 30000), "DOCUMENT")}
-
-STUDENT QUESTION:
-${wrapUntrusted(input.question, "QUESTION")}`;
-
+  const docText = doc[0].extractedText || "";
+  requireReadableDocumentText(docText);
+  const units = selectQuestionEvidence(docText,input.question);
+  if (!units.length) throw new Error("No readable document evidence found.");
   const response = await invokeLLM({
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt }
+    messages:[
+      {role:"system",content:"Answer the student's question using ONLY the supplied evidence. Carefully search all supplied evidence, including exact numbers and worked examples. Return JSON {answer: 'direct clear answer with page reference when known', notFound: false, citations: [{id: 1, quote: 'exact contiguous quote copied from that evidence'}]}. Every factual answer must cite exact copied evidence, including relevant numerical values; cite multiple excerpts if needed. If the supplied evidence truly does not answer, return {answer:'Not found',notFound:true,citations:[]}. Do not cite irrelevant excerpts or invent facts."},
+      {role:"user",content:wrapUntrusted(evidencePrompt(units),"DOCUMENT")+"\nStudent question:\n"+wrapUntrusted(input.question,"QUESTION")}
     ],
-    maxTokens: 2500
+    response_format:{type:"json_object"}, maxTokens:1800, temperature:0.1,
+    validationKey:"document-qa-evidence-v2",acceptJson:raw=>groundedAnswer(raw,units)!==null
   });
-
-  const answer = text(response?.choices?.[0]?.message?.content).trim();
-
-  return {
-    documentId: input.documentId,
-    documentName: docName,
-    cleanName,
-    question: input.question,
-    answer,
-    relevantSnippets
-  };
+  const result=groundedAnswer(safeParseJSON(text(response.choices[0]?.message.content),{}),units);
+  if(!result) throw new Error("The AI could not produce a supported answer. Please retry.");
+  return {documentId:input.documentId,documentName:docName,cleanName:docName.replace(/\.[^/.]+$/,"").replace(/[_-]+/g," "),question:input.question,...result};
 }
 
 export async function deleteStudyNote(userId: number, noteId: number) {

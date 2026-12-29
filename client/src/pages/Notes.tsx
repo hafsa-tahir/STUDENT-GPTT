@@ -41,7 +41,7 @@ import type { DiagramSpec } from "@shared/safeDiagram";
 
 type NoteContent = {
   overview?: string;
-  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[]; diagram?: DiagramSpec | null }>;
+  sections?: Array<{ heading?: string; explanation?: string; bullets?: string[]; diagram?: DiagramSpec | null; sourcePage?: number | null; sourceExcerpt?: string }>;
   revisionReminders?: string[];
 };
 
@@ -119,7 +119,7 @@ export default function Notes() {
   const [documentId, setDocumentId] = useState("");
   const [subjectId, setSubjectId] = useState("");
   const [filterSubjectId, setFilterSubjectId] = useState<number | "all">("all");
-  const [scopeType, setScopeType] = useState<(typeof scopeOptions)[number]>("document");
+  const [scopeType, setScopeType] = useState<(typeof scopeOptions)[number]>("topic");
   const [scopeLabel, setScopeLabel] = useState("");
   const [sticky, setSticky] = useState("");
   const [stickyColor, setStickyColor] = useState("yellow");
@@ -149,8 +149,8 @@ export default function Notes() {
   }, [revisions.data, filterSubjectId]);
 
   const generateNotes = trpc.notes.generate.useMutation({
-    onSuccess: data => {
-      utils.notes.list.invalidate();
+    onSuccess: async data => {
+      await utils.notes.list.invalidate();
       setSelectedNote(data.note.id);
       setError(null);
     },
@@ -169,8 +169,8 @@ export default function Notes() {
   const [selectedRevisionId, setSelectedRevisionId] = useState<number | null>(null);
 
   const generateRevision = trpc.revision.generate.useMutation({
-    onSuccess: (data: any) => {
-      utils.revision.list.invalidate();
+    onSuccess: async (data: any) => {
+      await utils.revision.list.invalidate();
       if (data?.id) setSelectedRevisionId(data.id);
       setError(null);
     },
@@ -192,19 +192,6 @@ export default function Notes() {
       setSticky("");
     }
   });
-
-  // Select first ready document if none selected
-  useEffect(() => {
-    if (!documentId && documents.data?.length) {
-      const readyDoc = documents.data.find(doc => doc.status === "ready") || documents.data[0];
-      if (readyDoc) {
-        setDocumentId(String(readyDoc.id));
-        if (readyDoc.subjectId) {
-          setSubjectId(String(readyDoc.subjectId));
-        }
-      }
-    }
-  }, [documents.data, documentId]);
 
   // Sync selected note to the latest one when filtered notes list loads
   useEffect(() => {
@@ -228,9 +215,9 @@ export default function Notes() {
   useEffect(() => {
     const params = new URLSearchParams(search);
     const docParam = params.get("documentId");
-    if (docParam) {
-      setDocumentId(docParam);
-    }
+    setDocumentId(docParam || "");
+    setScopeType(docParam ? "document" : "topic");
+    setScopeLabel("");
     const sub = params.get("subjectId");
     if (sub) {
       setSubjectId(sub);
@@ -242,9 +229,9 @@ export default function Notes() {
     }
   }, [search]);
 
-  const active = detail.data?.note;
+  const active = filteredNotes.some(n => n.id === selectedNote) ? detail.data?.note : undefined;
   const content = noteContent(active?.content);
-  const activeRevision = revisions.data?.find(r => r.id === selectedRevisionId) || revisions.data?.[0];
+  const activeRevision = filteredRevisions.find(r => r.id === selectedRevisionId);
   const revision = revisionContent(activeRevision?.content);
 
   const noteSpeechText = useMemo(() => {
@@ -397,10 +384,7 @@ export default function Notes() {
   ]);
 
   // Identify active document for grounded Q&A (strictly mode-aware so Revision never mixes with Notes!)
-  const currentDocId =
-    mode === "revision"
-      ? (activeRevision?.documentId || (documentId ? Number(documentId) : null))
-      : (active?.documentId || (documentId ? Number(documentId) : null));
+  const currentDocId = documentId ? Number(documentId) : null;
   const currentDoc = documents.data?.find(d => d.id === currentDocId);
 
   // Formatting payloads
@@ -409,29 +393,34 @@ export default function Notes() {
     ? selectedDocObj.originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ")
     : "Academic Study Material";
 
-  const isWhole =
-    scopeType === "document" ||
-    !scopeLabel.trim() ||
-    scopeLabel.trim().toLowerCase() === "whole" ||
-    scopeLabel.trim().toLowerCase().includes("complete");
-
-  const effectiveScopeLabel = isWhole ? "Complete Document" : scopeLabel.trim();
+  const isWhole = Boolean(selectedDocObj) && scopeType === "document";
+  const bareScope = scopeLabel.trim();
+  const numericScope = Boolean(selectedDocObj) && scopeType !== "topic" && /^\d$/.test(bareScope);
+  const effectiveScopeLabel = isWhole ? "Complete Document" : numericScope
+    ? scopeType === "range" ? `${bareScope}-${bareScope}` : `${scopeType} ${bareScope}`
+    : bareScope;
+  const canGenerate = Boolean(isWhole || effectiveScopeLabel.length >= 2)
+    && (!documentId || Boolean(selectedDocObj));
 
   const payloadTitle = selectedDocObj
     ? `${cleanDocTitle} — ${isWhole ? (mode === "notes" ? "Comprehensive Study Notes" : "Revision Guide") : effectiveScopeLabel}`
     : `${mode === "notes" ? "Notes" : "Revision"}: ${effectiveScopeLabel}`;
 
   const payload = {
-    title: payloadTitle,
+    title: payloadTitle.slice(0, 260),
     topic: documentId ? null : effectiveScopeLabel,
     subjectId: subjectId ? Number(subjectId) : null,
     documentId: documentId ? Number(documentId) : null,
-    scopeType,
-    scopeLabel: effectiveScopeLabel
+    scopeType: documentId ? scopeType : "topic" as const,
+    scopeLabel: effectiveScopeLabel.slice(0, 300)
   };
 
   async function generate() {
     setError(null);
+    if (!canGenerate) {
+      setError("Select a document or enter a topic/scope before generating.");
+      return;
+    }
     try {
       if (mode === "notes") {
         await generateNotes.mutateAsync(payload);
@@ -507,7 +496,7 @@ export default function Notes() {
                   Turn any document into structured, exhaustive notes.
                 </h1>
                 <p className="mt-1.5 text-[13px] sm:text-[13.5px] leading-6 text-[#F8E7E7]/85">
-                  Ingests every heading, concept, and formula from your uploaded source without missing a detail. Includes a strictly grounded Q&A box at the bottom.
+                  Build structured notes from available source text or a general topic. Verify important details against your original material.
                 </p>
 
                 {/* MicroKit Sliding Pill Mode Toggle */}
@@ -646,7 +635,11 @@ export default function Notes() {
               </div>
 
               <div className="mt-3 max-h-[260px] xl:max-h-[620px] space-y-2 overflow-y-auto pr-1">
-                {mode === "notes" ? (
+                {(mode === "notes" ? notes.isError : revisions.isError) ? (
+                  <p role="alert" className="p-4 text-sm text-[#724060]">Could not load saved work. <button className="underline" onClick={() => mode === "notes" ? notes.refetch() : revisions.refetch()}>Retry</button></p>
+                ) : (mode === "notes" ? notes.isLoading : revisions.isLoading) ? (
+                  <p role="status" className="p-4 text-sm text-[#724060]">Loading saved work…</p>
+                ) : mode === "notes" ? (
                   filteredNotes.length ? (
                     filteredNotes.map(item => {
                       const isSelected = item.id === selectedNote;
@@ -770,7 +763,7 @@ export default function Notes() {
                       {mode === "notes" ? "Generate Exhaustive Document Notes" : "Build Active-Recall Revision Guide"}
                     </h2>
                     <p className="text-[12px] text-[#A070A1]">
-                      Select an uploaded document. StudentGPT analyzes the entire text to build thorough, structured notes.
+                      Select a document and scope, or choose a general topic. Notes are based on the text available to StudentGPT.
                     </p>
                   </div>
                 </div>
@@ -783,6 +776,10 @@ export default function Notes() {
                       onChange={e => {
                         const newDocId = e.target.value;
                         setDocumentId(newDocId);
+                        setScopeType(newDocId ? "document" : "topic");
+                        setScopeLabel("");
+                        setQaHistory([]);
+                        setQaInput("");
                         const matchedDoc = documents.data?.find(d => String(d.id) === newDocId);
                         if (matchedDoc?.subjectId) {
                           setSubjectId(String(matchedDoc.subjectId));
@@ -827,10 +824,10 @@ export default function Notes() {
                       onChange={e => setScopeType(e.target.value as typeof scopeType)}
                       className="mt-1.5 h-11 w-full min-w-0 max-w-full truncate rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3 text-[13px] text-[#724060] outline-none transition focus:border-[#A070A1]"
                     >
-                      <option value="document">Complete Document (All Sections)</option>
-                      <option value="chapter">Specific Chapter</option>
-                      <option value="section">Specific Section / Part</option>
-                      <option value="range">Page / Concept Range</option>
+                      <option value="document" disabled={!documentId}>Complete Document (All Sections)</option>
+                      <option value="chapter" disabled={!documentId}>Specific Chapter</option>
+                      <option value="section" disabled={!documentId}>Specific Section / Part</option>
+                      <option value="range" disabled={!documentId}>Page / Concept Range</option>
                       <option value="topic">Custom Topic</option>
                     </select>
                   </label>
@@ -861,7 +858,7 @@ export default function Notes() {
                   <button
                     type="button"
                     onClick={generate}
-                    disabled={generateNotes.isPending || generateRevision.isPending}
+                    disabled={!canGenerate || generateNotes.isPending || generateRevision.isPending}
                     className="inline-flex h-11 w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#724060] px-5 text-[13px] font-semibold text-[#FDF3F3] shadow-md transition hover:bg-[#5b324c] disabled:opacity-50"
                   >
                     <Plus className="h-4 w-4" />
@@ -879,7 +876,7 @@ export default function Notes() {
                 <AiSynthesisLoader
                   title={
                     mode === "notes"
-                      ? "Synthesizing Exhaustive Study Notes…"
+                      ? "Generating Study Notes…"
                       : "Building Active-Recall Revision Sheet…"
                   }
                 />
@@ -959,6 +956,12 @@ export default function Notes() {
                               className="mt-2 text-[13.5px] leading-6 text-[#724060]/90"
                             />
 
+                            {section.sourceExcerpt && (
+                              <details className="mt-3 rounded-xl border border-[#F8E7E7] px-3 py-2 text-xs text-[#724060]">
+                                <summary className="cursor-pointer font-semibold">{section.sourcePage ? `Source: page ${section.sourcePage}` : "Source excerpt (page unknown)"}</summary>
+                                <p className="mt-2 whitespace-pre-wrap break-words leading-6">{section.sourceExcerpt}</p>
+                              </details>
+                            )}
                             {section.diagram && <SafeDiagram diagram={section.diagram} />}
 
                             <div className="mt-4 border-t border-[#F8E7E7] pt-3">
@@ -1095,9 +1098,9 @@ export default function Notes() {
                           generateRevision.mutate({
                             title: activeRevision.title || payloadTitle,
                             topic: null,
-                            subjectId: subjectId ? Number(subjectId) : null,
-                            documentId: activeRevision.documentId || (documentId ? Number(documentId) : null),
-                            scopeType: scopeType,
+                            subjectId: activeRevision.subjectId ?? null,
+                            documentId: activeRevision.documentId ?? null,
+                            scopeType: !activeRevision.documentId ? "topic" : /^(complete document|whole|all)$/i.test(activeRevision.scopeLabel ?? "") ? "document" : /^\d+(?:\s*[-–]\s*\d+)?$/.test(activeRevision.scopeLabel ?? "") ? "range" : "section",
                             scopeLabel: activeRevision.scopeLabel || scopeLabel || payloadTitle,
                           });
                         }}
@@ -1132,9 +1135,9 @@ export default function Notes() {
                           generateRevision.mutate({
                             title: activeRevision.title,
                             topic: null,
-                            subjectId: subjectId ? Number(subjectId) : null,
-                            documentId: activeRevision.documentId || (currentDocId ? Number(currentDocId) : null),
-                            scopeType: "document",
+                            subjectId: activeRevision.subjectId ?? null,
+                            documentId: activeRevision.documentId ?? null,
+                            scopeType: !activeRevision.documentId ? "topic" : /^(complete document|whole|all)$/i.test(activeRevision.scopeLabel ?? "") ? "document" : /^\d+(?:\s*[-–]\s*\d+)?$/.test(activeRevision.scopeLabel ?? "") ? "range" : "section",
                             scopeLabel: activeRevision.scopeLabel || activeRevision.title
                           });
                         }}

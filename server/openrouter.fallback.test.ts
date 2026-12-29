@@ -50,4 +50,39 @@ describe("OpenRouter model fallback", () => {
     expect(new Set(requestedModels).size).toBe(3);
     expect(result.choices[0]?.message.content).toBe("Fallback succeeded.");
   });
+  it("falls back when a provider returns valid JSON with the wrong structure", async () => {
+    const { invokeLLM } = await import("./_core/llm");
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes(".hf.space")) return new Response("down", { status: 503 });
+      calls++;
+      const content = calls === 1 ? JSON.stringify({ unrelated: true }) : JSON.stringify({ questions: ["valid"] });
+      return new Response(JSON.stringify({id:"structured",created:1,model:"test",choices:[{index:0,message:{role:"assistant",content},finish_reason:"stop"}]}), {headers:{"content-type":"application/json"}});
+    });
+    const result = await invokeLLM({
+      messages:[{role:"user",content:"Generate quiz"}], responseFormat:{type:"json_object"},
+      validationKey:"test-quiz", acceptJson: value => Array.isArray((value as {questions?: unknown}).questions)
+    });
+    expect(calls).toBe(2);
+    expect(JSON.parse(result.choices[0].message.content as string)).toEqual({questions:["valid"]});
+  });
+
+  it("never serves another user's cached AI response", async () => {
+    const { invokeLLM } = await import("./_core/llm");
+    const { runWithUser } = await import("./security/requestContext");
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      if (String(input).includes(".hf.space")) return new Response("down", { status: 503 });
+      const content = `answer-${++calls}`;
+      return new Response(JSON.stringify({id:"cache",created:1,model:"test",choices:[{index:0,message:{role:"assistant",content},finish_reason:"stop"}]}), {headers:{"content-type":"application/json"}});
+    });
+    const ask = () => invokeLLM({messages:[{role:"user",content:"Same question"}], maxTokens:32});
+    const first = await runWithUser(101, ask);
+    const second = await runWithUser(102, ask);
+    const again = await runWithUser(101, ask);
+    expect(first.choices[0].message.content).toBe("answer-1");
+    expect(second.choices[0].message.content).toBe("answer-2");
+    expect(again.choices[0].message.content).toBe("answer-1");
+    expect(calls).toBe(2);
+  });
 });

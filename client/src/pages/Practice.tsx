@@ -2,6 +2,7 @@ import { AppLoading, AuthError, StudentAppShell } from "@/components/StudentAppS
 import { MathRenderer } from "@/components/MathRenderer";
 import { AiSynthesisLoader } from "@/components/MicroInteractions";
 import { PracticeHistory } from "@/components/PracticeHistory";
+import { latestReviews, nextReviewAt } from "../../../shared/practiceSchedule";
 import { useSupabaseAuth } from "@/contexts/SupabaseAuthContext";
 import { trpc } from "@/lib/trpc";
 import { motion } from "framer-motion";
@@ -40,11 +41,20 @@ export default function Practice() {
   const [result, setResult] = useState<{ score: number; totalQuestions: number } | null>(
     null
   );
+  const [newDeckIds, setNewDeckIds] = useState<number[] | null>(null);
   const [cardIndex, setCardIndex] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const cards = trpc.flashcards.list.useQuery(undefined, { enabled: Boolean(user) });
+  const reviews = trpc.flashcards.reviews.useQuery(undefined,{enabled:Boolean(user)});
+  const recentReviews = useMemo(()=>latestReviews(reviews.data??[]),[reviews.data]);
+  const [dueOnly,setDueOnly]=useState(false);
+  const [now,setNow]=useState(()=>Date.now());
+  useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),60_000);return ()=>window.clearInterval(timer);},[]);
+  const baseCards = newDeckIds ? (cards.data ?? []).filter(card => newDeckIds.includes(card.id)) : (cards.data ?? []);
+  const dueCards=baseCards.filter(card=>{const last=recentReviews.get(card.id);return !last||nextReviewAt(last)<=now;});
+  const visibleCards=dueOnly?dueCards:baseCards;
   const subjects = trpc.academic.listSubjects.useQuery(undefined, {
     enabled: Boolean(user),
   });
@@ -60,23 +70,30 @@ export default function Practice() {
     onError: caught => setError(caught.message),
   });
   const submitQuiz = trpc.quizzes.submit.useMutation({
-    onSuccess: data =>
-      setResult({ score: data.score, totalQuestions: data.totalQuestions }),
+    onSuccess: async data => {
+      setResult({ score: data.score, totalQuestions: data.totalQuestions });
+      await utils.quizzes.attempts.invalidate();
+    },
     onError: caught => setError(caught.message),
   });
   const generateCards = trpc.flashcards.generate.useMutation({
     onSuccess: newCards => {
-      utils.flashcards.list.setData(undefined, newCards);
+      utils.flashcards.list.setData(undefined, old => [...newCards, ...(old ?? []).filter(card => !newCards.some(created => created.id === card.id))]);
       utils.flashcards.list.invalidate();
+      setNewDeckIds(newCards.map(card => card.id));
+      setDueOnly(false);
       setCardIndex(0);
       setRevealed(false);
     },
     onError: caught => setError(caught.message),
   });
   const review = trpc.flashcards.review.useMutation({
-    onSuccess: () => {
+    onError: caught => setError(caught.message),
+    onSuccess: async () => {
+      await utils.flashcards.reviews.invalidate();
+      setNow(Date.now());
       setCardIndex(index =>
-        Math.min(index + 1, Math.max(0, (cards.data?.length ?? 1) - 1))
+        Math.min(index + (dueOnly ? 0 : 1), Math.max(0, visibleCards.length - 1))
       );
       setRevealed(false);
     },
@@ -91,16 +108,11 @@ export default function Practice() {
     const sub = params.get("subjectId");
     if (sub) setSubjectId(sub);
     const docParam = params.get("documentId");
-    if (docParam) {
-      setDocumentId(docParam);
-      setScopeType("document");
-      const found = documents.data?.find(d => String(d.id) === docParam);
-      if (found) {
-        const cleanName = found.originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim();
-        setTopic(cleanName);
-      }
-    }
-  }, [search, documents.data]);
+    setDocumentId(docParam || "");
+    setScopeType(docParam ? "document" : "topic");
+    setScopeLabel("");
+    setError(null);
+  }, [search]);
 
   if (loading) return <AppLoading />;
   if (authError) return <AuthError message={authError} />;
@@ -114,21 +126,30 @@ export default function Practice() {
     const cleanDocTitle = selectedDoc
       ? selectedDoc.originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim()
       : "";
-    const effectiveTopic = cleanDocTitle || topic.trim() || "Academic Practice";
-    const scope = scopeLabel.trim() || (selectedDoc ? "Complete Document" : effectiveTopic);
+    const effectiveTopic = cleanDocTitle || topic.trim();
+    if (!effectiveTopic || (documentId && !selectedDoc)) {
+      setError("Enter a topic or choose an available document.");
+      return;
+    }
+    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2 && !(scopeType !== "topic" && /^\d$/.test(scopeLabel.trim()))) {
+      setError("Enter a chapter, section, page range or topic to focus on.");
+      return;
+    }
+    const scope = !selectedDoc ? effectiveTopic : scopeType === "document" ? "Complete Document" : scopeLabel.trim();
     try {
       const generated = await generateQuiz.mutateAsync({
-        title: `${cleanDocTitle || scope} practice`,
+        title: `${cleanDocTitle || scope} practice`.slice(0, 200),
         topic: effectiveTopic,
         subjectId: subjectId ? Number(subjectId) : null,
         documentId: documentId ? Number(documentId) : null,
-        scopeType: selectedDoc && !scopeLabel.trim() ? "document" : scopeType,
+        scopeType: !selectedDoc ? "topic" : scopeType,
         scopeLabel: scope,
         questionCount: Math.max(3, Math.min(15, Number(questionCount) || 5)),
         difficulty,
       });
       setQuiz(generated as unknown as Awaited<ReturnType<typeof generatePlaceholder>>);
       setAnswers({});
+      setResult(null);
     } catch { }
   }
 
@@ -139,21 +160,29 @@ export default function Practice() {
     const cleanDocTitle = selectedDoc
       ? selectedDoc.originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim()
       : "";
-    const effectiveTopic = cleanDocTitle || topic.trim() || "Academic Flashcards";
-    const scope = scopeLabel.trim() || (selectedDoc ? "Complete Document" : effectiveTopic);
+    const effectiveTopic = cleanDocTitle || topic.trim();
+    if (!effectiveTopic || (documentId && !selectedDoc)) {
+      setError("Enter a topic or choose an available document.");
+      return;
+    }
+    if (selectedDoc && scopeType !== "document" && scopeLabel.trim().length < 2 && !(scopeType !== "topic" && /^\d$/.test(scopeLabel.trim()))) {
+      setError("Enter a chapter, section, page range or topic to focus on.");
+      return;
+    }
+    const scope = !selectedDoc ? effectiveTopic : scopeType === "document" ? "Complete Document" : scopeLabel.trim();
     try {
       await generateCards.mutateAsync({
         topic: effectiveTopic,
         subjectId: subjectId ? Number(subjectId) : null,
         documentId: documentId ? Number(documentId) : null,
-        scopeType: selectedDoc && !scopeLabel.trim() ? "document" : scopeType,
+        scopeType: !selectedDoc ? "topic" : scopeType,
         scopeLabel: scope,
       });
     } catch { }
   }
 
   function submitAnswers() {
-    if (!quiz) return;
+    if (!quiz || submitQuiz.isPending || result) return;
     submitQuiz.mutate({
       quizId: quiz.quiz.id,
       answers: Object.entries(answers).map(([questionId, answer]) => ({
@@ -163,7 +192,7 @@ export default function Practice() {
     });
   }
 
-  const activeCard = cards.data?.[cardIndex];
+  const activeCard = visibleCards[Math.min(cardIndex,Math.max(0,visibleCards.length-1))];
 
   return (
     <StudentAppShell>
@@ -197,7 +226,7 @@ export default function Practice() {
                   <button
                     key={key}
                     type="button"
-                    onClick={() => setTab(key)}
+                    onClick={() => { setTab(key); setError(null); }}
                     className={`relative flex items-center gap-2 rounded-full px-4 py-2 text-[12.5px] font-bold transition-colors ${isActive ? "text-[#2D1826]" : "text-[#F8E7E7]/85 hover:text-white"
                       }`}
                   >
@@ -237,6 +266,7 @@ export default function Practice() {
                 required={!documentId}
               />
               <select
+                aria-label="Subject"
                 value={subjectId}
                 onChange={event => setSubjectId(event.target.value)}
                 className="h-11 w-full min-w-0 max-w-full truncate rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3 text-[12.5px] font-medium text-[#724060]"
@@ -249,10 +279,15 @@ export default function Practice() {
                 ))}
               </select>
               <select
+                aria-label="Source document"
                 value={documentId}
                 onChange={event => {
                   const docId = event.target.value;
                   setDocumentId(docId);
+                  setScopeType(docId ? "document" : "topic");
+                  setScopeLabel("");
+                  setError(null);
+                  if (!docId) setTopic("");
                   const found = documents.data?.find(d => String(d.id) === docId);
                   if (found) {
                     if (found.subjectId) setSubjectId(String(found.subjectId));
@@ -274,15 +309,16 @@ export default function Practice() {
                 ))}
               </select>
               <select
+                aria-label="Study scope"
                 value={scopeType}
                 onChange={event => setScopeType(event.target.value as typeof scopeType)}
                 className="h-11 w-full min-w-0 max-w-full truncate rounded-xl border border-[#F8E7E7] bg-[#FDF3F3] px-3 text-[12.5px] font-medium text-[#724060]"
               >
                 <option value="topic">Topic</option>
-                <option value="chapter">Chapter</option>
-                <option value="section">Section</option>
-                <option value="range">Range</option>
-                <option value="document">Complete PDF</option>
+                <option value="chapter" disabled={!documentId}>Chapter</option>
+                <option value="section" disabled={!documentId}>Section</option>
+                <option value="range" disabled={!documentId}>Range</option>
+                <option value="document" disabled={!documentId}>Complete PDF</option>
               </select>
               <input
                 value={scopeLabel}
@@ -453,7 +489,7 @@ export default function Practice() {
                 <button
                   onClick={submitAnswers}
                   disabled={
-                    submitQuiz.isPending ||
+                    submitQuiz.isPending || Boolean(result) ||
                     Object.keys(answers).length !== quiz.questions.length
                   }
                   className="mt-7 h-11 rounded-full bg-[#724060] px-7 text-[13px] font-bold text-white shadow-md transition hover:bg-[#5b324c] disabled:opacity-50"
@@ -484,7 +520,14 @@ export default function Practice() {
         {/* FLASHCARDS TAB — Bencho 3D Card Stack */}
         {tab === "flashcards" && (
           <section className="mt-5">
-            {cards.isLoading ? (
+            <div className="mb-3 flex flex-wrap gap-2 text-xs text-[#724060]">
+              <button type="button" disabled={reviews.isLoading || reviews.isError} className="rounded-full border bg-white px-3 py-2" onClick={()=>{setDueOnly(false);setCardIndex(0);setRevealed(false);}}>All cards</button>
+              <button type="button" disabled={reviews.isLoading || reviews.isError} className="rounded-full border bg-white px-3 py-2" onClick={()=>{setDueOnly(true);setCardIndex(0);setRevealed(false);}}>Due for review ({reviews.isSuccess ? dueCards.length : "…" })</button>
+              {dueOnly && !activeCard && reviews.isSuccess && <p>All cards in this deck are reviewed for now.</p>}
+            </div>
+            {cards.isError ? (
+              <div role="alert" className="rounded-[26px] bg-white p-8 text-sm text-[#724060]">Could not load flashcards. <button className="underline" onClick={() => cards.refetch()}>Retry</button></div>
+            ) : cards.isLoading ? (
               <div className="rounded-[26px] bg-white p-8 text-sm text-[#724060]">
                 Loading flashcards…
               </div>
@@ -492,13 +535,12 @@ export default function Practice() {
               <div className="rounded-[28px] border border-[#724060]/12 bg-white p-4 sm:p-8 shadow-[0_14px_34px_rgba(114,64,96,0.08)]">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[#724060]">
                   <span className="font-bold text-[#2D1826]">
-                    Card {cardIndex + 1} of {cards.data?.length}
+                    Card {Math.min(cardIndex+1,visibleCards.length)} of {visibleCards.length}
                   </span>
-                  <span className="rounded-full bg-[#FDF3F3] px-3 py-1 text-[11px] sm:text-[11.5px] font-bold text-[#724060]">
-                    Bencho 3D Spaced Repetition Stack
-                  </span>
+                  {newDeckIds ? <button className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]" onClick={() => { setNewDeckIds(null); setDueOnly(false); setCardIndex(0); setRevealed(false); }}>Show all saved cards</button> : <span className="rounded-full bg-[#FDF3F3] px-3 py-1 font-bold text-[#724060]">All saved cards</span>}
                 </div>
 
+                {recentReviews.get(activeCard.id) && <p className="mt-2 text-xs text-[#724060]">Next review: {new Date(nextReviewAt(recentReviews.get(activeCard.id)!)).toLocaleString()}</p>}
                 {/* Bencho 3D Layered Card Stack */}
                 <div className="relative mx-auto mt-5 sm:mt-6 max-w-2xl pb-6">
                   <div className="pointer-events-none absolute inset-x-6 sm:inset-x-10 -bottom-1 h-44 sm:h-48 rounded-[26px] bg-[#522943] opacity-75 shadow-md" />
@@ -534,17 +576,18 @@ export default function Practice() {
                       ["again", "Again", "bg-rose-50 text-rose-700 border-rose-200"],
                       ["hard", "Hard", "bg-[#FDF3F3] text-[#724060] border-[#F8E7E7]"],
                       ["good", "Good", "bg-[#F8E7E7] text-[#2D1826] border-[#724060]/20"],
-                      ["easy", "Easy ✓", "bg-[#724060] text-white border-[#724060]"],
+                      ["easy", "Easy", "bg-[#724060] text-white border-[#724060]"],
                     ] as const
                   ).map(([outcome, label, tone]) => (
                     <button
                       key={outcome}
+                      disabled={review.isPending}
                       onClick={() =>
                         review.mutate({ flashcardId: activeCard.id, outcome })
                       }
                       className={`h-10 rounded-full border text-[12.5px] font-bold transition hover:scale-[1.02] ${tone}`}
                     >
-                      {label}
+                      {label}{recentReviews.get(activeCard.id)?.outcome === outcome ? " ✓" : ""}
                     </button>
                   ))}
                 </div>
@@ -563,11 +606,11 @@ export default function Practice() {
                   <button
                     onClick={() => {
                       setCardIndex(
-                        Math.min((cards.data?.length ?? 1) - 1, cardIndex + 1)
+                        Math.min(visibleCards.length - 1, cardIndex + 1)
                       );
                       setRevealed(false);
                     }}
-                    disabled={cardIndex >= (cards.data?.length ?? 1) - 1}
+                    disabled={cardIndex >= visibleCards.length - 1}
                     className="inline-flex items-center gap-1 rounded-full bg-[#2D1826] px-5 py-1.5 text-[12.5px] font-semibold text-white shadow-xs hover:bg-[#724060] disabled:opacity-40"
                   >
                     Next Card <ChevronRight className="h-4 w-4" />

@@ -1,4 +1,6 @@
 import { getSupabaseAccessToken } from "./supabase";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { MAX_SERVERLESS_UPLOAD_BYTES, MAX_SERVERLESS_JSON_BYTES } from "@shared/documentIntegrity";
 
 const VISION_SETTING_KEY = "studentgpt_pdf_vision_enabled";
 
@@ -20,7 +22,7 @@ export function isSupportedDocumentFile(file: File): boolean {
   return (
     mime === "application/pdf" ||
     name.endsWith(".pdf") ||
-    mime.startsWith("image/") ||
+    ["image/png", "image/jpeg", "image/webp"].includes(mime) ||
     name.endsWith(".png") ||
     name.endsWith(".jpg") ||
     name.endsWith(".jpeg") ||
@@ -78,6 +80,7 @@ export async function extractPdfInBrowser(
     /\.(png|jpe?g|webp)$/i.test(file.name);
 
   if (isImage) {
+    if (!includeImages) throw new Error("Enable vision OCR before uploading an image.");
     try {
       const dataUrl = await imageFileToDataUrl(file, 1400);
       return {
@@ -92,42 +95,22 @@ export async function extractPdfInBrowser(
 
   try {
     const pdfjsLib: any = await import("pdfjs-dist");
-    // Configure worker using CDN or inline fallback so it works in Vite & Android WebView
-    if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || "5.4.296"}/pdf.worker.min.mjs`;
-    }
-
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
     const arrayBuffer = await file.arrayBuffer();
-    let pdfDocument: any;
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer), useSystemFonts: true,
+      isEvalSupported: false, enableXfa: false, maxImageSize: 4 * 1024 * 1024,
+    });
+    const pdfDocument = await loadingTask.promise;
     try {
-      const loadingTask = pdfjsLib.getDocument({
-        data: new Uint8Array(arrayBuffer),
-        useSystemFonts: true,
-        isEvalSupported: false,
-      });
-      pdfDocument = await loadingTask.promise;
-    } catch {
-      // Fallback: disable worker if CDN worker is blocked
-      if (pdfjsLib.GlobalWorkerOptions) {
-        pdfjsLib.GlobalWorkerOptions.workerSrc = "";
-      }
-      const loadingTask = pdfjsLib.getDocument({
-        data: new Uint8Array(arrayBuffer),
-        useSystemFonts: true,
-        disableFontFace: true,
-        isEvalSupported: false,
-      });
-      pdfDocument = await loadingTask.promise;
-    }
-
     const numPages: number = pdfDocument.numPages || 1;
     const pageTexts: string[] = [];
+    let collectedChars = 0;
     const pageImages: string[] = [];
 
-    // Extract text from up to 60 pages
-    const maxTextPages = Math.min(numPages, 60);
-    // Render up to 4 pages as images when includeImages is true or when pages have little text (scanned/diagrams)
-    const maxImagePages = includeImages ? Math.min(numPages, 4) : 0;
+    if (numPages > 500) throw new Error("Documents are limited to 500 pages. Split the PDF.");
+    const maxTextPages = numPages;
+    const maxImagePages = Math.min(numPages, 4);
 
     for (let i = 1; i <= maxTextPages; i++) {
       try {
@@ -138,12 +121,14 @@ export async function extractPdfInBrowser(
           .filter(Boolean);
         const pageText = strings.join(" ").replace(/\s+/g, " ").trim();
         if (pageText.length > 0) {
+          collectedChars += pageText.length;
+          if (collectedChars > 1_500_000) return { extractedText: "", pageImages: [], pageCount: numPages };
           pageTexts.push(`[Page ${i}]\n${pageText}`);
         }
 
         // Render page to canvas if Vision/Image mode is enabled (or if page is scanned with < 40 chars)
         const shouldRenderPage =
-          pageImages.length < 4 &&
+          includeImages && pageImages.length < 4 &&
           (i <= maxImagePages || pageText.length < 40);
 
         if (shouldRenderPage && typeof document !== "undefined") {
@@ -181,12 +166,16 @@ export async function extractPdfInBrowser(
       pageImages,
       pageCount: numPages,
     };
+    } finally {
+      await loadingTask.destroy();
+    }
   } catch (err) {
-    console.warn("[Browser PDF Pre-Extraction Notice]:", err);
+    if (err instanceof Error && err.message.includes("500 pages")) throw err;
+    console.warn("[Browser PDF Pre-Extraction Notice]:", err instanceof Error ? err.name : "unknown");
     return {
       extractedText: "",
       pageImages: [],
-      pageCount: 1,
+      pageCount: 0,
     };
   }
 }
@@ -219,8 +208,8 @@ export interface UploadedDocumentRecord {
 
 /**
  * Uploads a PDF (with or without images/scanned pages) or an Image file to /api/documents/upload.
- * Automatically performs browser-side text + page snapshot extraction so scanned PDFs,
- * diagram-heavy lecture slides, and large PDFs (> 4.5 MB) always succeed on Vercel Serverless.
+ * Performs bounded client-side extraction and always sends the original bytes.
+ * Oversized payloads are rejected rather than silently replacing the file.
  */
 export async function uploadStudyDocument({
   file,
@@ -232,8 +221,8 @@ export async function uploadStudyDocument({
     throw new Error("Please select a PDF file (.pdf) or lecture image (.png, .jpg, .webp).");
   }
 
-  if (file.size > 30 * 1024 * 1024) {
-    throw new Error("Files must be 30 MB or smaller.");
+  if (file.size > MAX_SERVERLESS_UPLOAD_BYTES) {
+    throw new Error("Files must be 2.4 MB or smaller. Split large PDFs into smaller files to preserve the original.");
   }
 
   const token = getSupabaseAccessToken();
@@ -252,17 +241,19 @@ export async function uploadStudyDocument({
     includeImages
   );
 
-  // Include raw binary as base64 if file is <= 2.4 MB so total JSON payload stays well below Vercel's 4.5 MB limit
-  let fileBase64: string | undefined;
-  if (file.size <= 2.4 * 1024 * 1024) {
-    try {
-      const ab = await file.arrayBuffer();
-      fileBase64 = arrayBufferToBase64(ab);
-    } catch {
-      fileBase64 = undefined;
-    }
-  }
-
+  // The original bytes must always arrive; never silently substitute a placeholder.
+  const fileBase64 = arrayBufferToBase64(await file.arrayBuffer());
+  const payload = {
+    fileName: file.name, mimeType: file.type || "application/pdf", byteSize: file.size,
+    subjectId: subjectId && subjectId > 0 ? subjectId : null, includeImages,
+    extractedText: extractedText.length <= 1_500_000 ? extractedText : "",
+    pageImages: includeImages ? pageImages.slice(0, 4) : [] as string[],
+    pageCount: pageCount > 0 ? pageCount : null, fileBase64,
+  };
+  // Vercel rejects oversized JSON before our API sees it. Keep original bytes; trim optional snapshots.
+  while (new Blob([JSON.stringify(payload)]).size > MAX_SERVERLESS_JSON_BYTES && payload.pageImages.length > 0) payload.pageImages.pop();
+  if (new Blob([JSON.stringify(payload)]).size > MAX_SERVERLESS_JSON_BYTES) payload.extractedText = "";
+  if (new Blob([JSON.stringify(payload)]).size > MAX_SERVERLESS_JSON_BYTES) throw new Error("The file payload is too large. Split the original into smaller files.");
   onStatus?.(
     includeImages && pageImages.length > 0
       ? "Analyzing PDF visuals & indexing…"
@@ -277,17 +268,7 @@ export async function uploadStudyDocument({
       "X-File-Name": encodeURIComponent(file.name),
       ...(subjectId && subjectId > 0 ? { "X-Subject-Id": String(subjectId) } : {}),
     },
-    body: JSON.stringify({
-      fileName: file.name,
-      mimeType: file.type || "application/pdf",
-      byteSize: file.size,
-      subjectId: subjectId && subjectId > 0 ? subjectId : null,
-      includeImages,
-      extractedText,
-      pageImages: includeImages ? pageImages.slice(0, 4) : pageImages.slice(0, 2),
-      pageCount,
-      fileBase64,
-    }),
+    body: JSON.stringify(payload),
   });
 
   let body: {

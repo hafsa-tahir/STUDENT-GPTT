@@ -1,13 +1,14 @@
 import { and, desc, eq } from "drizzle-orm";
 import { researchBriefs, researchExports, researchSources, topics } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
-import { filterGenuineQuote } from "../shared/quoteFilter";
 import { assertOwnedSubject, getDb } from "./db";
 import { searchCommunityPerspectives } from "./serpapiService";
 import { storageGetSignedUrl, storagePut } from "./storage";
 import { searchResearchVideos } from "./youtubeService";
 import { safeFetch, SafeFetchError } from "./security/ssrf";
 import { logSecurityEvent } from "./security/errors";
+import { retrieveResearchReferences, referenceContext, validateReferenceMarkers } from "./researchReferences";
+import { wrapUntrusted } from "./security/promptSafety";
 
 function database<T>(value: T | null): T { if (!value) throw new Error("The database connection is not available."); return value; }
 function content(value: unknown) { return typeof value === "string" ? value : ""; }
@@ -22,7 +23,7 @@ type ExportInput = { title: string; researchQuestion: string; overview: string |
 
 export function createResearchMarkdown(input: ExportInput) {
   const board = (input.boardContent && typeof input.boardContent === "object" ? input.boardContent : {}) as Record<string, unknown>;
-  const quote = filterGenuineQuote(board.quote);
+  const quote = null as { text: string; author: string; context?: string } | null;
   const section = (heading: string, values: string[]) => values.length ? ["", `## ${heading}`, ...values.map(value => `- ${value}`)] : [];
   
   const objectivesRaw = Array.isArray(board.objectives) ? board.objectives : [];
@@ -103,6 +104,7 @@ export function createResearchMarkdown(input: ExportInput) {
     ...quoteSection,
     "",
     "## Reference Appendix & Resources",
+    ...(Array.isArray(board.retrievedReferences) ? board.retrievedReferences.map((ref: any) => `- [${ref.id}] ${ref.title} — ${ref.url}\n  ${ref.evidence}`) : []),
     "",
     "### Recommended Video Lectures",
     ...input.videos.map(video => `- ${video.title} — ${video.url}${video.relevance ? `\n  Relevance: ${video.relevance}` : ""}`),
@@ -145,9 +147,9 @@ const RESEARCH_SYSTEM_PROMPT = `You are an academic research assistant helping s
 ACCURACY RULES (these override everything else):
 - Never invent facts, dates, names, numbers, institutions, or quotations. If you are not confident about a detail, leave it out or say it is uncertain.
 - Only name people and organizations that are genuinely associated with this specific topic. Do not name technology companies, universities, or labs unless they actually work on it.
-- NEVER fabricate a generic boilerplate list of premier universities (such as MIT, Stanford, Oxford, Cambridge) or tech giants (Google, IBM, Microsoft) unless this exact topic is fundamentally and provably researched by them. If the topic is unverified, ambiguous, or not found in major academic indexes, state that explicitly and do not invent affiliations.
+- NEVER fabricate a generic boilerplate list of premier universities (such as MIT, Stanford, Oxford, Cambridge) or tech giants (Google, IBM, Microsoft) unless this exact topic is fundamentally and provably researched by them. If evidence is unavailable, say that you cannot verify affiliations; do not claim to have searched academic indexes.
 - No generic filler. Every sentence must say something specific to the topic.
-- If source notes are provided, prefer them over your own memory and stay within what they support. Never claim a source says something it does not.
+- Source notes have not been independently verified. Use them with attribution; do not claim any web search or database verification that did not occur. Omit named institutions, precise historical milestones, current discoveries, or quotations unless explicitly supported by supplied source notes. Otherwise describe the general concept and say what needs verification. Set quote to null; never invent citations.
 - Write for a motivated student: precise, clear, no hype.
 
 FIRST, decide what kind of thing the topic is and set "topicType". Then adapt every section to that type:
@@ -277,9 +279,12 @@ export async function synthesizeResearchBrief(userId: number, briefId: number) {
   await db.update(researchBriefs).set({ status: "generating", failureReason: null }).where(and(eq(researchBriefs.id, briefId), eq(researchBriefs.userId, userId)));
 
   try {
-    const sourceNotes = loaded.sources.length
+    const references = await retrieveResearchReferences(loaded.brief.title);
+    const userSourceNotes = loaded.sources.length
       ? loaded.sources.map(source => `Source note: ${source.title}${source.url ? ` (${source.url})` : ""}\n${source.note ?? ""}`).join("\n\n")
       : "";
+    const sourceNotes = wrapUntrusted(userSourceNotes + "\n\nRetrieved bibliographic records and available abstracts:\n" + referenceContext(references), "RESEARCH_SOURCES");
+    const evidenceRule = "Use [R1], [R2], etc. only for retrieved records that actually support the statement. A title alone does not establish a factual claim. Never invent DOI, source IDs, named institutions, historical dates, or empirical breakthroughs. For unsupported historical/current claims state that evidence is unavailable. Frame future possibilities as questions, not predictions.";
     const title = loaded.brief.title;
     const prompt = buildResearchUserPrompt(title, loaded.brief.researchQuestion, sourceNotes);
 
@@ -317,11 +322,7 @@ ${sourceNotes}
 Write the structured conceptual foundations, research methodology, and mastery roadmap for "${title}".
 Return ONLY a valid JSON object with these exact keys:
 {
-  "quote": {
-    "text": "A genuine, famous quote by a pioneering scientist or scholar about ${title}",
-    "author": "Full name of the scientist/scholar",
-    "context": "Their credentials and historical context"
-  },
+  "quote": null,
   "keyConcepts": [
     { "name": "Core Concept 1 of ${title}", "explanation": "Detailed 3-sentence technical explanation with governing principles." },
     { "name": "Core Concept 2 of ${title}", "explanation": "Detailed 3-sentence technical explanation with governing principles." },
@@ -377,7 +378,7 @@ Return ONLY a valid JSON object with these exact keys:
       try {
         const resp1 = await invokeLLM({
           messages: [
-            { role: "system", content: RESEARCH_SYSTEM_PROMPT },
+            { role: "system", content: RESEARCH_SYSTEM_PROMPT + "\n" + evidenceRule },
             { role: "user", content: pass1Prompt }
           ],
           temperature: 0.25,
@@ -389,7 +390,7 @@ Return ONLY a valid JSON object with these exact keys:
 
         const resp2 = await invokeLLM({
           messages: [
-            { role: "system", content: RESEARCH_SYSTEM_PROMPT },
+            { role: "system", content: RESEARCH_SYSTEM_PROMPT + "\n" + evidenceRule },
             { role: "user", content: pass2Prompt }
           ],
           temperature: 0.25,
@@ -416,7 +417,7 @@ Return ONLY a valid JSON object with these exact keys:
           futureOutlook: joinParas(part1.futureOutlook_paragraph_1, part1.futureOutlook_paragraph_2) || part1.futureOutlook || part2.futureOutlook,
         };
 
-        if (isValidSynthesis(combined)) {
+        if (isValidSynthesis(combined) && validateReferenceMarkers(JSON.stringify(combined),references)) {
           parsed = combined;
           break;
         } else {
@@ -434,7 +435,7 @@ Return ONLY a valid JSON object with these exact keys:
     }
 
     // Clean quote: only keep if genuine and attributed (never keep "No established quote found" / "Unknown")
-    const cleanQuote = filterGenuineQuote(parsed.quote);
+    const cleanQuote = null;
 
     // Clean limitations: 1-3 items to double-check
     const cleanLimitations = Array.isArray(parsed.limitations)
@@ -443,12 +444,14 @@ Return ONLY a valid JSON object with these exact keys:
 
     const parsedBoard = (parsed.boardContent && typeof parsed.boardContent === "object" ? parsed.boardContent : {}) as Record<string, unknown>;
 
+    const supportedDetail = (value:string) => references.length && /\[R\d+\]/.test(value) ? value : "No retrieved reference substantiates this section. Consult primary literature before making specific claims.";
     const boardContent = {
+      retrievedReferences: references,
       topicType: parsed.topicType.trim(),
       definition: parsed.definition.trim(),
       description: parsed.overview.trim(),
       howItWorks: parsed.howItWorks.trim(),
-      pastSummary: parsed.pastSummary.trim(),
+      pastSummary: supportedDetail(parsed.pastSummary.trim()),
       presentAndContributors: (() => {
         const raw = parsed.presentAndContributors.trim();
         const isUnverified = (parsed.overview || "").toLowerCase().includes("absence from peer-reviewed") ||
@@ -456,13 +459,13 @@ Return ONLY a valid JSON object with these exact keys:
                              (parsed.overview || "").toLowerCase().includes("speculative linguistic");
         const hasGenericDump = /(MIT|Stanford|Oxford|Cambridge).*?(Google|IBM|Microsoft)/i.test(raw);
         if (isUnverified && hasGenericDump) {
-          return `Because "${title}" does not appear in standard academic literature or peer-reviewed databases, there are no verified research groups, academic departments, or industrial laboratories dedicated to this subject. Any claims of formal institutional programs are unverified.`;
+          return `Specific institutional affiliations for "${title}" have not been verified. Consult primary sources before citing them.`;
         }
-        return raw;
+        return supportedDetail(raw);
       })(),
       futureOutlook: parsed.futureOutlook.trim(),
       quote: cleanQuote,
-      limitations: cleanLimitations,
+      limitations: [...cleanLimitations, references.length ? "Retrieved references contain bibliographic metadata and available abstracts, not independently verified full text. Check each cited assertion against the original publication." : "Reference retrieval returned no sources. This is an unverified study guide, not a citable research paper."],
       projectFocus: typeof parsedBoard.projectFocus === "string" && !parsedBoard.projectFocus.includes("<")
         ? parsedBoard.projectFocus.trim()
         : `Key insights and mastery of ${title}`,

@@ -6,9 +6,9 @@ MAX_MESSAGES = 40
 
 
 def verify_secret(provided, expected) -> bool:
-    """Constant-time comparison. When no secret is configured (expected is empty) authentication is disabled."""
-    if not expected:
-        return True
+    """Constant-time comparison. Reject requests if a secret is not configured."""
+    if not isinstance(expected, str) or not expected:
+        return False
     if not isinstance(provided, str) or not provided:
         return False
     return hmac.compare_digest(provided.encode("utf-8"), str(expected).encode("utf-8"))

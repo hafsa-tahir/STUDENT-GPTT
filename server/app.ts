@@ -128,7 +128,7 @@ export function createExpressApp() {
   app.post(
     ["/api/documents/upload", "/documents/upload"],
     express.json({ limit: UPLOAD_LIMITS.maxJsonBytes }),
-    express.raw({ type: ["application/pdf", "application/octet-stream"], limit: UPLOAD_LIMITS.maxPdfBytes }),
+    express.raw({ type: ["application/pdf", "application/octet-stream", "image/png", "image/jpeg", "image/webp"], limit: UPLOAD_LIMITS.maxPdfBytes }),
     async (req, res) => {
       try {
         const user = await authenticateSupabaseRequest(req);
@@ -162,7 +162,7 @@ export function createExpressApp() {
             const document = await uploadPrivatePdf(user.id, {
               buffer: pdfBuffer,
               name: originalName,
-              mimeType: "application/pdf",
+              mimeType: body.mimeType,
               byteSize: body.byteSize,
               subjectId,
               extractedText: body.extractedText || "",
@@ -178,12 +178,13 @@ export function createExpressApp() {
           }
 
           // Case 2: Raw binary upload (must be a PDF; verified by file signature inside uploadPrivatePdf)
-          if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          const rawBody: unknown = req.body;
+          if (!Buffer.isBuffer(rawBody) || Buffer.byteLength(rawBody) === 0) {
             return res.status(415).json({ error: "Upload a PDF document as application/pdf or JSON." });
           }
           const originalName = safeDecodeHeader(req.headers["x-file-name"], "study-document.pdf");
           const document = await uploadPrivatePdf(user.id, {
-            buffer: req.body,
+            buffer: rawBody,
             name: originalName,
             mimeType: "application/pdf",
             subjectId: safeHeaderNumber(req.headers["x-subject-id"]),

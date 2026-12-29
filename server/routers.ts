@@ -79,7 +79,7 @@ export const appRouter = router({
     create: protectedProcedure.input(chatConversationInput).mutation(async ({ ctx, input }) => { try { return await createChatConversation(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     get: protectedProcedure.input(z.object({ conversationId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getChatConversation(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
     send: limitedProcedure("aiChat").input(chatMessageInput).mutation(async ({ ctx, input }) => { try { return await sendChatMessage(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
-    regenerate: limitedProcedure("aiChat").input(z.object({ conversationId: z.number().int().positive() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
+    regenerate: limitedProcedure("aiChat").input(z.object({ conversationId: z.number().int().positive(), learningMode: learningModeInput.optional() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId, input.learningMode); } catch (error) { return toApiError(error); } }),
   }),
   documents: router({
     list: protectedProcedure

@@ -1,51 +1,32 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { attemptAnswers, documentChunks, documents, flashcardReviews, flashcards, quizAttempts, quizQuestions, quizzes } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
-import { validateFlashcards, validateQuizQuestions } from "./security/aiJson";
+import { balanceQuizOptions, validateFlashcards, validateQuizQuestions } from "./security/aiJson";
 import { wrapUntrusted } from "./security/promptSafety";
+import { requireReadableDocumentText } from "../shared/documentIntegrity";
+import { selectDocumentScope } from "./documentStudy";
 
 function dbOrThrow<T>(db: T | null): T { if (!db) throw new Error("The database connection is not available."); return db; }
 function text(value: unknown) { return typeof value === "string" ? value : ""; }
 
-async function studySource(userId: number, topic: string, documentId?: number, scopeLabel?: string) {
+async function studySource(userId: number, topic: string, documentId?: number, scopeLabel?: string, scopeType?: string) {
   const db = dbOrThrow(await getDb());
-  if (!documentId) return `Topic: ${topic}`;
+  if (!documentId) return `GENERAL TOPIC (no document attached). Use accurate subject knowledge only for this topic.\n${wrapUntrusted(topic, "TOPIC")}`;
   const document = await db.select().from(documents).where(and(eq(documents.id, documentId), eq(documents.userId, userId), eq(documents.status, "ready"))).limit(1);
   if (!document[0]) throw new Error("The selected PDF document could not be found.");
 
   const cleanDocName = document[0].originalName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim();
-  const isWhole = !scopeLabel || scopeLabel.toLowerCase() === "whole" || scopeLabel.toLowerCase().includes("complete");
-  const cleanScope = isWhole ? "Complete Document" : scopeLabel;
+  const cleanScope = scopeType === "document" ? "Complete Document" : scopeLabel ?? "";
+  const rawText = (document[0].extractedText || "").trim();
+  requireReadableDocumentText(rawText);
+  const scopedText=selectDocumentScope(rawText,scopeType ?? "topic",cleanScope);
+  if(scopedText.length>14000) throw new Error("Select a smaller page range to create practice from all the selected content.");
+  return `STRICT SOURCE BOUNDING: Generate questions ONLY from the exact selected source below. Do not use outside subject knowledge.\nDocument: ${cleanDocName}\nRequested scope: ${cleanScope}\n\n${wrapUntrusted(scopedText,"DOCUMENT")}`;
 
-  let text = (document[0].extractedText || "").trim();
-  if (!text || text.length < 100) {
-    let chunks = await db.select()
-      .from(documentChunks)
-      .where(eq(documentChunks.documentId, documentId))
-      .orderBy(asc(documentChunks.chunkIndex))
-      .limit(45);
-    text = chunks.map(chunk => chunk.content).join("\n\n").trim();
-  }
-
-  const cleanRealText = text
-    .replace(/--\s*\d+\s*of\s*\d+\s*--/gi, "")
-    .trim();
-
-  let sampledText = cleanRealText;
-  if (cleanRealText.length > 10000) {
-    const mid = Math.floor(cleanRealText.length / 2);
-    sampledText = [
-      cleanRealText.slice(0, 3800),
-      cleanRealText.slice(Math.max(0, mid - 1700), mid + 1700),
-      cleanRealText.slice(-3000),
-    ].join("\n\n---\n\n");
-  }
-
-  return `STRICT SOURCE BOUNDING: Generate questions ONLY from this exact document. Do NOT use any other topic or outside subject.\nDocument: ${document[0].originalName} (${cleanDocName})\nRequested scope: ${cleanScope}\n\n${wrapUntrusted(sampledText, "DOCUMENT")}`;
 }
 
-function normalizeQuizQuestions(raw: unknown) {
+export function normalizeQuizQuestions(raw: unknown) {
   if (!raw || typeof raw !== "object") return [];
   const obj = raw as Record<string, any>;
   const rawList = Array.isArray(obj) 
@@ -70,21 +51,20 @@ function normalizeQuizQuestions(raw: unknown) {
         ? item.prompt
         : (typeof item.question === "string" ? item.question : "");
       
+      const choices = item.options ?? item.choices;
       let options: string[] = [];
-      if (Array.isArray(item.options)) {
-        options = item.options.map((o: unknown) => String(o));
-      } else if (Array.isArray(item.choices)) {
-        options = item.choices.map((c: unknown) => String(c));
+      const choiceText = (v: unknown) => typeof v === "string" ? v.trim() :
+        (v && typeof v === "object" && "text" in v && typeof v.text === "string" ? v.text.trim() : "");
+      if (Array.isArray(choices)) options = choices.map(choiceText);
+      else if (choices && typeof choices === "object" && ["A", "B", "C", "D"].every(k => k in choices)) {
+        options = ["A", "B", "C", "D"].map(k => choiceText(choices[k]));
       }
-
-      const correctAnswer = typeof item.correctAnswer === "string" && item.correctAnswer.trim()
-        ? item.correctAnswer
-        : (typeof item.answer === "string" ? item.answer : "");
-
-      const explanation = typeof item.explanation === "string" && item.explanation.trim()
-        ? item.explanation
-        : (typeof item.reason === "string" && item.reason.trim() ? item.reason : "Correct answer based on study source.");
-
+      const explicitAnswer = item.correctAnswer ?? item.correct_answer ?? item.answer;
+      const index = item.correctIndex ?? item.correct_index;
+      const correctAnswer = typeof explicitAnswer === "string" && explicitAnswer.trim() ? explicitAnswer :
+        Number.isInteger(index) && index >= 0 && index < 4 ? options[index] : "";
+      const explanation = typeof item.explanation === "string" ? item.explanation :
+        typeof item.reason === "string" ? item.reason : typeof item.rationale === "string" ? item.rationale : "";
       candidates.push({ prompt, options, correctAnswer, explanation });
     }
   }
@@ -93,7 +73,7 @@ function normalizeQuizQuestions(raw: unknown) {
   return validateQuizQuestions(candidates);
 }
 
-function normalizeFlashcards(raw: unknown) {
+export function normalizeFlashcards(raw: unknown) {
   if (!raw || typeof raw !== "object") return [];
   const obj = raw as Record<string, any>;
   const rawList = Array.isArray(obj) ? obj : (Array.isArray(obj.cards) ? obj.cards : (Array.isArray(obj.flashcards) ? obj.flashcards : []));
@@ -121,16 +101,16 @@ export async function generateQuiz(userId: number, input: { title: string; topic
   if (effectiveSubjectId) await assertOwnedSubject(userId, effectiveSubjectId);
   const count = Math.max(3, Math.min(15, Number(input.questionCount) || 5));
   const scope = input.scopeLabel || input.topic;
-  const source = await studySource(userId, input.topic, input.documentId ?? undefined, scope);
+  const source = await studySource(userId, input.topic, input.documentId ?? undefined, scope, input.scopeType);
 
   const questions: Array<{ prompt: string; options: string[]; correctAnswer: string; explanation: string }> = [];
-  const maxBatches = Math.ceil(count / 5) + 1;
+  const maxBatches = Math.ceil(count / 5);
 
   for (let batchIdx = 0; batchIdx < maxBatches && questions.length < count; batchIdx++) {
     const needed = Math.min(5, count - questions.length);
     const existingPrompts = questions.map(q => q.prompt).join(" | ");
-    const avoidClause = existingPrompts ? `\nDo NOT repeat these questions: ${existingPrompts}` : "";
-    const sysPrompt = `You are a rigorous university exam author. Create EXACTLY ${needed} multiple-choice quiz questions strictly from the supplied study source. NEVER invent questions from another subject or outside document. Return ONLY a JSON object with a "questions" array containing EXACTLY ${needed} items. Each item must have "prompt", "options" (array of 4 strings), "correctAnswer" (must match one of the 4 options), and "explanation".`;
+    const avoidClause = existingPrompts ? `\nDo NOT repeat or paraphrase any of these previously tested concepts: ${existingPrompts}` : "";
+    const sysPrompt = `You are a rigorous university exam author. Create EXACTLY ${needed} multiple-choice quiz questions ${input.documentId ? "from the attached source text only" : "about the supplied topic using accurate subject knowledge"}. Do not introduce unrelated subjects. Return valid JSON only: {"questions":[{"prompt":"Question text","options":["Option A text","Option B text","Option C text","Option D text"],"correctAnswer":"Option A text","explanation":"Specific reason why this is correct"}]}. Cover different source facts and examples across the entire quiz, not reworded repetitions. Exactly one option must be correct, including after unit conversions or equivalent formulas. Make every distractor unambiguously false for the question as written. Every option must be distinct and independently meaningful; do not refer to option letters, positions, or all/none of the above. The correct answer may be at any position. Explain using the actual answer text, not its letter. Return EXACTLY ${needed} complete items, no markdown fences or placeholder text.`;
     const usrPrompt = `Difficulty: ${input.difficulty}\nRequested ${input.scopeType ?? "topic"}: ${scope}\nREQUIRED QUESTION COUNT: Generate EXACTLY ${needed} multiple-choice questions strictly from the study source below.${avoidClause}\n\n${source}`;
 
     try {
@@ -140,27 +120,42 @@ export async function generateQuiz(userId: number, input: { title: string; topic
           { role: "user", content: usrPrompt }
         ],
         response_format: { type: "json_object" },
-        maxTokens: 1150,
+        maxTokens: Math.max(2200, needed * 650),
+        temperature: 0.2,
+        validationKey: `quiz-v2:${needed}`,
+        acceptJson: raw => {
+          const valid = normalizeQuizQuestions(raw);
+          const distinct = new Set(valid.filter(q => !questions.some(old => old.prompt.trim().toLowerCase() === q.prompt.trim().toLowerCase())).map(q => q.prompt.trim().toLowerCase()));
+          return distinct.size >= needed;
+        },
       });
       const raw = text(response.choices[0]?.message.content);
       const batchQuestions = normalizeQuizQuestions(safeParseJSON<unknown>(raw, { questions: [] }));
       for (const bq of batchQuestions) {
-        if (questions.length < count && !questions.some(existing => existing.prompt === bq.prompt)) {
+        if (questions.length < count && !questions.some(existing => existing.prompt.trim().toLowerCase() === bq.prompt.trim().toLowerCase())) {
           questions.push(bq);
         }
       }
-    } catch (e) {
-      console.warn(`Quiz batch ${batchIdx + 1} failed:`, e);
+    } catch {
+      // Do not repeatedly consume quota when no provider can deliver a valid result.
+      break;
     }
   }
 
-  if (questions.length === 0) {
-    throw new Error("Could not generate quiz questions from the selected document. Please try again.");
+  if (questions.length !== count) {
+    throw new Error(input.documentId
+      ? "Could not generate enough valid quiz questions from this document. Try a smaller readable section."
+      : "Could not generate enough valid quiz questions for this topic. Try again shortly or choose a more specific topic.");
   }
   const db = dbOrThrow(await getDb());
-  const inserted = await db.insert(quizzes).values({ userId, subjectId: input.subjectId ?? null, documentId: input.documentId ?? null, title: input.title, difficulty: input.difficulty, sourceType: input.documentId ? "document" : "topic" });
-  const quizId = Number(inserted[0].insertId);
-  for (let position = 0; position < questions.length; position++) { const question = questions[position]; await db.insert(quizQuestions).values({ quizId, position, questionType: "multiple_choice", prompt: question.prompt, options: question.options, correctAnswer: question.correctAnswer, explanation: question.explanation }); }
+  const quizId = await db.transaction(async tx => {
+    const inserted = await tx.insert(quizzes).values({ userId, subjectId: effectiveSubjectId ?? null, documentId: input.documentId ?? null, title: input.title, difficulty: input.difficulty, sourceType: input.documentId ? "document" : "topic" });
+    const id = Number(inserted[0].insertId);
+    await tx.insert(quizQuestions).values(balanceQuizOptions(questions).map((question, position) => ({
+      quizId: id, position, questionType: "multiple_choice" as const, prompt: question.prompt, options: question.options, correctAnswer: question.correctAnswer, explanation: question.explanation
+    })));
+    return id;
+  });
   return getQuiz(userId, quizId);
 }
 
@@ -171,11 +166,17 @@ export async function getQuiz(userId: number, quizId: number) {
 }
 
 export async function submitQuiz(userId: number, quizId: number, answers: Array<{ questionId: number; answer: string }>) {
-  const loaded = await getQuiz(userId, quizId); const db = dbOrThrow(await getDb()); const map = new Map(answers.map(answer => [answer.questionId, answer.answer.trim().toLowerCase()]));
-  const score = loaded.questions.reduce((total, question) => total + (map.get(question.id) === question.correctAnswer.trim().toLowerCase() ? 1 : 0), 0);
-  const inserted = await db.insert(quizAttempts).values({ quizId, userId, score, totalQuestions: loaded.questions.length }); const attemptId = Number(inserted[0].insertId);
-  for (const question of loaded.questions) { const answer = map.get(question.id) ?? ""; await db.insert(attemptAnswers).values({ attemptId, questionId: question.id, answer, isCorrect: answer === question.correctAnswer.trim().toLowerCase() }); }
-  return { score, totalQuestions: loaded.questions.length, questions: loaded.questions };
+  const loaded = await getQuiz(userId, quizId);
+  const db = dbOrThrow(await getDb());
+  const map = new Map(answers.map(a => [a.questionId, a.answer.trim().toLowerCase()]));
+  const score = loaded.questions.reduce((total,q) => total + (map.get(q.id) === q.correctAnswer.trim().toLowerCase() ? 1 : 0),0);
+  const attemptId = await db.transaction(async tx => {
+    const inserted=await tx.insert(quizAttempts).values({quizId,userId,score,totalQuestions:loaded.questions.length});
+    const id=Number(inserted[0].insertId);
+    await tx.insert(attemptAnswers).values(loaded.questions.map(q=>({attemptId:id,questionId:q.id,answer:map.get(q.id)??"",isCorrect:map.get(q.id)===q.correctAnswer.trim().toLowerCase()})));
+    return id;
+  });
+  return {attemptId, score,totalQuestions:loaded.questions.length,questions:loaded.questions};
 }
 
 export async function generateFlashcards(userId: number, input: { topic: string; subjectId?: number | null; documentId?: number | null; scopeType?: "topic" | "chapter" | "section" | "range" | "document"; scopeLabel?: string }) {
@@ -188,33 +189,39 @@ export async function generateFlashcards(userId: number, input: { topic: string;
     }
   }
   if (effectiveSubjectId) await assertOwnedSubject(userId, effectiveSubjectId);
-  const source = await studySource(userId, input.topic, input.documentId ?? undefined, input.scopeLabel || input.topic);
+  const source = await studySource(userId, input.topic, input.documentId ?? undefined, input.scopeLabel || input.topic, input.scopeType);
   const response = await invokeLLM({
     messages: [
-      { role: "system", content: "You are an academic flashcard author. Create 8 high-yield flashcards STRICTLY from the supplied study source. NEVER include concepts from any other document or outside subject. Return ONLY a valid JSON object with a 'cards' array where each item has 'front' and 'back'." },
+      { role: "system", content: `Create exactly 8 distinct, accurate flashcards ${input.documentId ? "from the attached source text only" : "on the supplied general topic (no PDF attached)"}. Return valid JSON only: {"cards":[{"front":"specific question","back":"specific correct answer"}]}. No placeholders or unrelated topics.` },
       { role: "user", content: `Create 8 flashcards with a clear question/concept on 'front' and a concise, accurate answer on 'back', strictly from this source:\n\n${source}` }
     ],
     response_format: { type: "json_object" },
-    maxTokens: 2500
+    maxTokens: 3200,
+    temperature: 0.2,
+    validationKey: "flashcards-v2",
+    acceptJson: raw => new Set(normalizeFlashcards(raw).map(card => card.front.toLowerCase())).size >= 8,
   });
   const raw = text(response.choices[0]?.message.content);
   const parsedRaw = safeParseJSON<unknown>(raw, { cards: [] });
-  const cards = normalizeFlashcards(parsedRaw);
-  if (cards.length === 0) throw new Error("Could not generate flashcards from this document. Please try again.");
+  const cards = normalizeFlashcards(parsedRaw).filter((card, idx, all) => all.findIndex(c => c.front.toLowerCase() === card.front.toLowerCase()) === idx).slice(0, 8);
+  if (cards.length !== 8) throw new Error(input.documentId
+    ? "Could not generate valid flashcards from this document. Try a smaller readable section."
+    : "Could not generate valid flashcards for this topic. Please try again shortly.");
   const db = dbOrThrow(await getDb());
-  // Replace previous flashcard deck so cards from older PDFs never mix with the current PDF
-  await db.delete(flashcards).where(eq(flashcards.userId, userId));
-  const created = [];
-  for (const card of cards) {
-    const result = await db.insert(flashcards).values({ userId, subjectId: effectiveSubjectId ?? null, documentId: input.documentId ?? null, front: card.front, back: card.back, sourceType: input.documentId ? "document" : "topic" });
-    const id = Number(result[0].insertId);
-    const stored = await db.select().from(flashcards).where(and(eq(flashcards.id, id), eq(flashcards.userId, userId))).limit(1);
-    if (stored[0]) created.push(stored[0]);
-  }
-  return created;
+  // Append atomically. Generating a new set must never delete a student's earlier decks/reviews.
+  return db.transaction(async tx => {
+    const created = [];
+    for (const card of cards) {
+      const result = await tx.insert(flashcards).values({ userId, subjectId: effectiveSubjectId ?? null, documentId: input.documentId ?? null, front: card.front, back: card.back, sourceType: input.documentId ? "document" : "topic" });
+      const stored = await tx.select().from(flashcards).where(and(eq(flashcards.id, Number(result[0].insertId)), eq(flashcards.userId, userId))).limit(1);
+      if (!stored[0]) throw new Error("Could not save flashcards. Please try again.");
+      created.push(stored[0]);
+    }
+    return created;
+  });
 }
 
-export async function listFlashcards(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcards).where(eq(flashcards.userId, userId)).orderBy(asc(flashcards.createdAt)); }
+export async function listFlashcards(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcards).where(eq(flashcards.userId, userId)).orderBy(desc(flashcards.createdAt), desc(flashcards.id)); }
 export async function reviewFlashcard(userId: number, flashcardId: number, outcome: "again" | "hard" | "good" | "easy") { const db = dbOrThrow(await getDb()); const card = await db.select({ id: flashcards.id }).from(flashcards).where(and(eq(flashcards.id, flashcardId), eq(flashcards.userId, userId))).limit(1); if (!card[0]) throw new Error("Flashcard not found."); await db.insert(flashcardReviews).values({ flashcardId, userId, outcome }); return { success: true } as const; }
-export async function listQuizAttemptHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(quizAttempts).where(eq(quizAttempts.userId, userId)).orderBy(asc(quizAttempts.completedAt)); }
-export async function listFlashcardReviewHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcardReviews).where(eq(flashcardReviews.userId, userId)).orderBy(asc(flashcardReviews.reviewedAt)); }
+export async function listQuizAttemptHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(quizAttempts).where(eq(quizAttempts.userId, userId)).orderBy(asc(quizAttempts.completedAt), asc(quizAttempts.id)); }
+export async function listFlashcardReviewHistory(userId: number) { const db = dbOrThrow(await getDb()); return db.select().from(flashcardReviews).where(eq(flashcardReviews.userId, userId)).orderBy(asc(flashcardReviews.reviewedAt), asc(flashcardReviews.id)); }

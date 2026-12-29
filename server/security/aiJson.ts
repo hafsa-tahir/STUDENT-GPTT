@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { randomInt } from "node:crypto";
 
 /**
  * Strict handling of AI-produced JSON (OWASP LLM02 / insecure output handling).
@@ -70,3 +71,27 @@ export function validateFlashcards(items: unknown[]) {
   return valid;
 }
 
+
+/** Balance answer positions in new quizzes without changing any option or answer text. */
+export function balanceQuizOptions<T extends { options: string[]; correctAnswer: string; explanation: string; prompt: string }>(questions: readonly T[]): T[] {
+  function shuffle<TValue>(items: readonly TValue[]): TValue[] {
+    const copy = [...items];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+  let positions: number[] = [];
+  return questions.map(question => {
+    // Legacy/model-generated references to option order must not have their meaning changed.
+    if (question.options.length !== 4 || !question.options.includes(question.correctAnswer) ||
+        /(?:all|none|both|either) (?:of )?(?:the )?(?:above|below)|(?:option|choice|answer)\s*[A-D]\b|\b[A-D]\s*(?:and|or)\s*[A-D]\b/i.test([question.prompt, question.explanation, ...question.options].join(" "))) {
+      return question;
+    }
+    if (!positions.length) positions = shuffle([0, 1, 2, 3]);
+    const options = shuffle(question.options.filter(option => option !== question.correctAnswer));
+    options.splice(positions.pop()!, 0, question.correctAnswer);
+    return { ...question, options };
+  });
+}

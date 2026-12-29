@@ -9,9 +9,9 @@ spec.loader.exec_module(auth)
 
 
 class VerifySecretTests(unittest.TestCase):
-    def test_disabled_when_no_secret_configured(self):
-        self.assertTrue(auth.verify_secret("", ""))
-        self.assertTrue(auth.verify_secret(None, None))
+    def test_rejects_when_no_secret_configured(self):
+        self.assertFalse(auth.verify_secret("", ""))
+        self.assertFalse(auth.verify_secret(None, None))
 
     def test_accepts_exact_secret(self):
         self.assertTrue(auth.verify_secret("s3cret-value-0123456789", "s3cret-value-0123456789"))

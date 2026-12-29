@@ -26,11 +26,6 @@ import {
 import { ChangeEvent, DragEvent, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 
-const DEMO_TASKS = [
-  { id: -1, title: "Upload & synthesize lecture PDF", done: true },
-  { id: -2, title: "Review 3D flashcards & take quiz", done: false },
-];
-
 export default function Dashboard() {
   const { user, loading, authError } = useSupabaseAuth();
   const [, setLocation] = useLocation();
@@ -38,10 +33,6 @@ export default function Dashboard() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [hoveredCard, setHoveredCard] = useState<number | null>(null);
-  const [demoTaskState, setDemoTaskState] = useState<Record<number, boolean>>({
-    [-1]: true,
-    [-2]: false,
-  });
   const [isDraggingPdf, setIsDraggingPdf] = useState(false);
   const [uploadingPdf, setUploadingPdf] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -79,43 +70,27 @@ export default function Dashboard() {
   if (authError) return <AuthError message={authError} />;
   if (!user) return <AppLoading />;
 
-  const userDisplayName =
-    (user?.user_metadata?.full_name as string | undefined)?.split(" ")[0] ||
-    (user?.user_metadata?.name as string | undefined)?.split(" ")[0] ||
-    user?.email?.split("@")[0] ||
-    "Student";
-
-  const data = dashboard.data || {
-    profile: {
-      id: 1,
-      userId: 1,
-      preferredName: userDisplayName,
-      studyLevel: "University",
-      primaryExamGoal: null,
-      timezone: "UTC",
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    },
-    subjects: [],
-    todayItems: [],
-    upcomingPlans: [],
-    activity: [],
-    recentSessions: [],
-    sessionMinutesToday: 0,
-  };
+  if (dashboard.isLoading) return <AppLoading />;
+  if (dashboard.isError || !dashboard.data) return (
+    <StudentAppShell>
+      <div className="mx-auto max-w-lg p-8" role="alert">
+        <h1 className="text-xl font-bold">Dashboard unavailable</h1>
+        <p className="mt-2">Your study data could not be loaded. Please try again.</p>
+        <button className="mt-4 rounded-full bg-[#724060] px-4 py-2 text-white" onClick={() => dashboard.refetch()}>Retry</button>
+      </div>
+    </StudentAppShell>
+  );
+  const data = dashboard.data;
 
   const name =
     data.profile?.preferredName ||
     (user.user_metadata?.full_name as string | undefined)?.split(" ")[0] ||
     "Student";
 
-  const demoDoneCount = Object.values(demoTaskState).filter(Boolean).length;
   const completedCount = data.todayItems.filter(item => item.completedAt).length;
   const completion = data.todayItems.length
     ? Math.round((completedCount / data.todayItems.length) * 100)
-    : data.sessionMinutesToday > 0
-    ? Math.min(100, Math.round((data.sessionMinutesToday / 30) * 100))
-    : Math.round((demoDoneCount / DEMO_TASKS.length) * 100);
+    : Math.min(100, Math.round((data.sessionMinutesToday / 30) * 100));
 
   // Determine primary resume item
   const latestNote = notesQuery.data?.[0];
@@ -330,19 +305,14 @@ export default function Dashboard() {
                       <span>Continue</span>
                       <ArrowRight className="h-4 w-4 text-[#724060] transition-transform duration-200 group-hover:translate-x-1" />
                     </button>
-                    <button
+                    {(latestNote || latestResearch) && <button
                       type="button"
-                      onClick={() => setLocation("/notes")}
+                      onClick={() => setLocation(latestNote ? "/notes" : "/research")}
                       className="inline-flex items-center gap-2 rounded-full border border-white/20 bg-white/12 px-4 py-2.5 text-[12px] font-semibold text-[#FDF3F3] backdrop-blur-md transition hover:bg-white/20 cursor-pointer"
                     >
                       <Volume2 className="h-3.5 w-3.5 text-[#F8E7E7]" />
-                      <span>Play Audio Lecture</span>
-                      <span className="flex items-end gap-0.5 h-3">
-                        <span className="w-0.5 h-2 bg-[#F8E7E7] rounded-full animate-pulse" />
-                        <span className="w-0.5 h-3 bg-[#F8E7E7] rounded-full animate-pulse" />
-                        <span className="w-0.5 h-1.5 bg-[#F8E7E7] rounded-full animate-pulse" />
-                      </span>
-                    </button>
+                      <span>Open {latestNote ? "notes" : "research"} audio</span>
+                    </button>}
                   </div>
                 </div>
               </div>
@@ -649,36 +619,16 @@ export default function Dashboard() {
 
                   {/* Interactive MicroKit Bounce Checkboxes */}
                   <div className="mt-4 space-y-2">
-                    {(data.todayItems.length > 0
-                      ? data.todayItems.slice(0, 2).map(item => ({
-                          id: item.id,
-                          title: item.title,
-                          done: Boolean(item.completedAt),
-                          isReal: true,
-                        }))
-                      : DEMO_TASKS.map(t => ({
-                          id: t.id,
-                          title: t.title,
-                          done: Boolean(demoTaskState[t.id]),
-                          isReal: false,
-                        }))
-                    ).map(task => (
+                    {!data.todayItems.length && <p className="py-2 text-sm text-[#724060]">No tasks scheduled today. Open Planner to add a task.</p>}
+                    {data.todayItems.slice(0, 2).map(item => ({
+                      id: item.id, title: item.title, done: Boolean(item.completedAt),
+                    })).map(task => (
                       <button
                         key={task.id}
                         type="button"
-                        onClick={() => {
-                          if (task.isReal) {
-                            completeItemMutation.mutate({
-                              id: task.id,
-                              completed: !task.done,
-                            });
-                          } else {
-                            setDemoTaskState(prev => ({
-                              ...prev,
-                              [task.id]: !prev[task.id],
-                            }));
-                          }
-                        }}
+                        disabled={completeItemMutation.isPending}
+                        aria-pressed={task.done}
+                        onClick={() => completeItemMutation.mutate({ id: task.id, completed: !task.done })}
                         className="flex w-full items-center gap-2.5 rounded-xl bg-[#FDF3F3]/90 px-3.5 py-2 text-left transition hover:bg-[#F8E7E7] cursor-pointer"
                       >
                         <motion.span
@@ -772,24 +722,11 @@ export default function Dashboard() {
                   </div>
 
                   <div className="mt-5 grid grid-cols-2 gap-3">
-                    {(data.subjects.length > 0
-                      ? data.subjects.slice(0, 3)
-                      : [
-                          { id: -1, name: "Physics 201", color: "#724060" },
-                          { id: -2, name: "Calculus II", color: "#A070A1" },
-                          { id: -3, name: "Computer Science", color: "#522943" },
-                        ]
-                    ).map(subject => (
+                    {data.subjects.slice(0, 3).map(subject => (
                       <button
                         key={subject.id}
                         type="button"
-                        onClick={() =>
-                          setLocation(
-                            subject.id > 0
-                              ? `/subjects?subjectId=${subject.id}`
-                              : "/subjects?create=1"
-                          )
-                        }
+                        onClick={() => setLocation(`/subjects?subjectId=${subject.id}`)}
                         className="group relative overflow-hidden rounded-2xl border border-[#724060]/12 bg-[#FDF3F3] p-3.5 text-left transition hover:-translate-y-0.5 hover:bg-[#F8E7E7] cursor-pointer"
                       >
                         <div className="flex items-center justify-between">
@@ -803,7 +740,7 @@ export default function Dashboard() {
                           {subject.name}
                         </p>
                         <p className="mt-0.5 text-[10.5px] font-semibold text-[#724060]/70">
-                          {subject.id > 0 ? "Open folder →" : "Sample folder →"}
+                          Open folder →
                         </p>
                       </button>
                     ))}

@@ -18,7 +18,6 @@ import {
 import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 import { MathRenderer } from "@/components/MathRenderer";
-import { filterGenuineQuote } from "@shared/quoteFilter";
 import { VoiceReader } from "@/components/VoiceReader";
 import { generateResearchLecture } from "@/lib/lectureGenerator";
 
@@ -52,6 +51,7 @@ type Board = {
   misconceptions?: string[];
   verificationChecklist?: string[];
   limitations?: string[];
+  retrievedReferences?: Array<{id:string;title:string;url:string;evidence:string}>;
 };
 
 function strings(value: unknown): string[] { 
@@ -113,7 +113,7 @@ function getResolvedPaperData(title: string, briefOverview?: string | null, boar
     pastSummary: boardData?.pastSummary || "",
     presentAndContributors: boardData?.presentAndContributors || "",
     futureOutlook: boardData?.futureOutlook || "",
-    quote: filterGenuineQuote(boardData?.quote),
+    quote: null as Quote | null, // Existing AI quotes have not been independently source-verified.
     limitations: Array.isArray(boardData?.limitations) ? boardData.limitations.filter(Boolean) : []
   };
 }
@@ -453,7 +453,7 @@ export default function Research() {
                   <Compass className="h-3.5 w-3.5 shrink-0" /> Academic Research Canvas
                 </p>
                 <h1 className="mt-3 text-[23px] font-bold leading-snug tracking-tight sm:text-[34px]">
-                  Build a publication-grade research paper for any topic.
+                  Build an AI-assisted study guide for any topic.
                 </h1>
                 <p className="mt-2 text-[13px] sm:text-[13.5px] leading-6 text-[#F8E7E7]/85">
                   Transforms any inquiry into a structured scholarly paper: formal definitions, operational mechanisms, past-present-future landscape, research objectives, verified videos, and downloadable papers.
@@ -530,7 +530,11 @@ export default function Research() {
             </aside>
 
             <main className="min-w-0">
-              {brief ? (
+              {(briefs.isLoading || (Boolean(selectedId) && selected.isLoading)) ? (
+                <div role="status" className="p-8 text-[#724060]">Loading research guide…</div>
+              ) : (briefs.isError || selected.isError) ? (
+                <div role="alert" className="p-8 text-[#724060]">Could not load research. <button className="underline" onClick={() => { void briefs.refetch(); if (selectedId) void selected.refetch(); }}>Retry</button></div>
+              ) : brief ? (
                 <>
                   {/* Action Toolbar & Topic Summary */}
                   <div className="rounded-[24px] border border-[#F8E7E7] bg-white p-5 shadow-xs sm:p-7">
@@ -588,12 +592,11 @@ export default function Research() {
                   {(synthesize.isPending || brief.status === "generating") && (
                     <div className="mt-6">
                       <AiSynthesisLoader
-                        title="Synthesizing Publication-Grade Research Paper…"
+                        title="Generating AI-assisted research guide…"
                         steps={[
-                          "Formulating academic definitions & operational mechanisms…",
-                          "Mapping past, present & future scientific landscape…",
-                          "Verifying scholarly citations & YouTube lectures…",
-                          "Typesetting multi-section research canvas…",
+                          "Waiting for the AI response…",
+                          "This may take a moment…",
+                          "Still working on your request…",
                         ]}
                       />
                     </div>
@@ -603,7 +606,7 @@ export default function Research() {
                   {brief.status === "ready" && (
                     <div className="mt-6">
                       <VoiceReader
-                        title={`Listen to "${brief.title}" Preprint`}
+                        title={`Listen to "${brief.title}" guide`}
                         text={speechText}
                         lectureText={lectureText}
                       />
@@ -928,16 +931,16 @@ export default function Research() {
                       <div>
                         <div className="flex items-center gap-2">
                           <PlayCircle className="h-4 w-4 text-[#A070A1]" />
-                          <h3 className="text-[15px] font-bold text-[#724060]">Verified Video Lectures & Resources</h3>
+                          <h3 className="text-[15px] font-bold text-[#724060]">Suggested Video Lectures & Resources</h3>
                         </div>
                         <p className="mt-1 text-[12px] leading-5 text-[#A070A1]">
-                          Videos retrieved using the exact topic title and ranked by syllabus relevance.
+                          Suggested by topic match; accuracy and syllabus relevance have not been independently verified.
                         </p>
                       </div>
                       <span className="bg-[#F8E7E7] px-2 py-1 text-[10px] font-bold uppercase tracking-[.12em] text-[#A070A1]">YouTube</span>
                     </div>
                     <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                      {videos.isLoading ? (
+                      {videos.isError ? <p role="alert">Video resources are temporarily unavailable.</p> : videos.isLoading ? (
                         [1, 2, 3].map(item => <div key={item} className="h-44 animate-pulse bg-[#F8E7E7]" />)
                       ) : videos.data?.length ? (
                         videos.data.map(video => (
@@ -969,12 +972,15 @@ export default function Research() {
                     <section className="border border-[#F8E7E7] bg-[#FDF3F3] p-5 shadow-sm">
                       <div className="flex items-center gap-2">
                         <MessageCircleMore className="h-4 w-4 text-[#A070A1]" />
-                        <h3 className="text-[14px] font-bold">Scholarly & Community Discussions</h3>
+                        <h3 className="text-[14px] font-bold">Community Discussions</h3>
                       </div>
                       <p className="mt-1 text-[12px] leading-5 text-[#A070A1]">
-                        Reddit and Quora discussions provide qualitative community context and edge-case perspectives.
+                        Community discussions are not scholarly evidence; verify their claims independently.
                       </p>
                       <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                        {community.isLoading && <p role="status" className="text-xs">Loading community links…</p>}
+                        {community.isError && <p role="alert" className="text-xs">Community links unavailable.</p>}
+                        {!community.isLoading && !community.isError && !community.data?.length && <p className="text-xs">No community links found.</p>}
                         {community.data?.slice(0, 4).map(item => (
                           <a 
                             key={item.url} 
@@ -996,7 +1002,7 @@ export default function Research() {
                         <h3 className="text-[14px] font-bold">Saved Research Papers</h3>
                       </div>
                       <p className="mt-1 text-[12px] leading-5 text-[#A070A1]">
-                        Download a publication-ready Markdown research paper directly to this device.
+                        Download an AI-generated Markdown study guide to review and verify.
                       </p>
                       <div className="mt-4 space-y-2">
                         {exportHistory.data?.length ? (
@@ -1019,6 +1025,18 @@ export default function Research() {
                     </section>
                   </div>
 
+                  {Boolean(projectBoard.retrievedReferences?.length) && (
+                    <section className="mt-6 border border-[#F8E7E7] bg-white p-5 shadow-sm">
+                      <h3 className="text-[14px] font-bold">Retrieved academic references</h3>
+                      <p className="mt-1 text-xs text-[#724060]">Crossref bibliographic records and available abstracts. Verify claims against the full publications.</p>
+                      <ul className="mt-3 space-y-3">
+                        {projectBoard.retrievedReferences?.map(ref => <li key={ref.id} className="text-xs leading-5 text-[#724060]">
+                          <a href={safeExternalUrl(ref.url)} target="_blank" rel="noopener noreferrer" className="font-semibold underline">[{ref.id}] {ref.title}</a>
+                          <details><summary className="cursor-pointer">Retrieved evidence</summary><p>{ref.evidence}</p></details>
+                        </li>)}
+                      </ul>
+                    </section>
+                  )}
                   {/* Source Desk */}
                   <section className="mt-6 border border-[#F8E7E7] bg-[#FDF3F3] p-5 shadow-sm">
                     <div className="flex items-center gap-2">
@@ -1026,7 +1044,7 @@ export default function Research() {
                       <h3 className="text-[14px] font-bold">Student Source Desk & Field Notes</h3>
                     </div>
                     <p className="mt-1 text-[12px] text-[#A070A1]">
-                      Add citations, professor notes, or reference links to deepen future syntheses.
+                      Add citations, professor notes, or reference links to inform future syntheses. AI output is not independently verified. {sourceItems.length === 0 && "No source notes have been supplied for this guide."}
                     </p>
                     <div className="mt-4 grid gap-5 lg:grid-cols-[1fr_.9fr]">
                       <div className="space-y-2">
@@ -1085,9 +1103,9 @@ export default function Research() {
                         className="h-40 w-64 object-cover"
                       />
                     </div>
-                    <h2 className="mt-4 text-xl font-bold text-[#2D1826]">Start a publication-grade research paper.</h2>
+                    <h2 className="mt-4 text-xl font-bold text-[#2D1826]">Start an AI-assisted research guide.</h2>
                     <p className="mx-auto mt-2 max-w-sm text-[13px] leading-6 text-[#724060]/75">
-                      Choose a topic and StudentGPT will create a formal research paper with definitions, operational mechanics, chronological landscape, objectives, and verified resources.
+                      Choose a topic to generate a study guide with definitions, explanations, history, and suggested resources. Check factual claims against primary sources.
                     </p>
                     <button
                       onClick={() => setComposerOpen(true)}
@@ -1108,7 +1126,7 @@ export default function Research() {
                 <p className="text-[10px] font-bold uppercase tracking-[.16em] text-[#A070A1]">New research paper</p>
                 <h2 className="mt-2 text-[25px] font-bold tracking-[-.04em] text-[#724060]">What would you like to investigate?</h2>
                 <p className="mt-2 text-[13px] leading-5 text-[#A070A1]">
-                  StudentGPT will generate a publication-ready academic research paper with definitions, mechanisms, chronology, and verified references.
+                  StudentGPT will generate an AI-assisted study guide. Suggested resources and claims still require independent verification.
                 </p>
                 <div className="mt-6 space-y-4">
                   <label className="block text-[12px] font-bold text-[#724060]">
