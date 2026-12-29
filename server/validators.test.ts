@@ -32,6 +32,8 @@ describe("academic input validation", () => {
 
   it("requires a bounded study-chat request", () => {
     expect(chatMessageInput.parse({ conversationId: 4, content: "Explain conservation of energy." }).conversationId).toBe(4);
+    expect(chatMessageInput.parse({ conversationId: 4, content: "Explain.", learningMode: "step_by_step" }).learningMode).toBe("step_by_step");
+    expect(() => chatMessageInput.parse({ conversationId: 4, content: "Explain.", learningMode: "invalid" })).toThrow();
     expect(() => chatMessageInput.parse({ conversationId: 0, content: "x" })).toThrow();
     expect(() => chatMessageInput.parse({ conversationId: 4, content: "x".repeat(12001) })).toThrow();
   });

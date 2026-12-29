@@ -338,7 +338,7 @@ export async function generateStudyNotes(userId: number, input: SourceInput & { 
       };
       const response = await invokeLLM({
         messages: [
-          {role:"system", content:"You are an academic tutor writing clear, complete study notes from supplied excerpts only. Return exactly one section for EACH evidence ID, in order. Preserve every definition, distinction, formula, unit, example, result, limitation and common mistake. Use the original heading where present. Explain in simple language, with concise non-repetitive bullets. Do not add facts or examples. Use exact numerical values, and LaTeX delimiters only when needed. Return JSON {sections:[{id:1,heading:'Original heading',explanation:'Clear explanation',bullets:['Specific source fact']}],revisionReminders:['Question']} with no extra sections. Each source unit must have its own explanation and bullets."},
+          {role:"system", content:"You are an academic tutor writing clear, complete study notes from supplied excerpts only. Return exactly one section for EACH evidence ID, in order. Preserve every definition, distinction, formula, unit, example, result, limitation and common mistake. Use the original heading where present. Explain in simple language, with concise non-repetitive bullets. Do not add facts or examples. Use exact numerical values, and LaTeX delimiters only when needed. Return JSON {sections:[{id:1,heading:'Original heading',explanation:'Clear explanation',bullets:['Specific source fact']}],revisionReminders:['A specific active-recall question about the supplied evidence']} with no extra sections. Never return placeholder or generic questions. Each source unit must have its own explanation and bullets."},
           {role:"user", content:wrapUntrusted(evidencePrompt(group),"DOCUMENT")}
         ],
         response_format:{type:"json_object"}, maxTokens:4200, temperature:0.1,
@@ -350,7 +350,7 @@ export async function generateStudyNotes(userId: number, input: SourceInput & { 
         const item=parsed.sections.find(s=>s.id===u.id)!;
         sections.push({heading:item.heading.trim(),explanation:item.explanation.trim(),bullets:item.bullets.map(b=>b.trim()),sourcePage:u.page,sourceExcerpt:u.text});
       }
-      if(Array.isArray(parsed.revisionReminders)) reminders.push(...parsed.revisionReminders.filter((s):s is string=>typeof s==="string" && s.length<500));
+      if(Array.isArray(parsed.revisionReminders)) reminders.push(...parsed.revisionReminders.filter((s):s is string=>typeof s==="string" && s.trim().length>=15 && s.length<500 && !/^(?:question|reminder|active.recall question|is any part of the material unclear)\b/i.test(s.trim())));
       model=response.model ?? model;
     }
     const db = database(await getDb());

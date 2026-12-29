@@ -174,6 +174,25 @@ describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", 
     await expect(chat.sendChatMessage(B, { conversationId: bConversationId, content: "summarise", documentId: a.doc })).rejects.toThrow();
   });
 
+  it("honors changed tutor modes and keeps the owned PDF on regeneration", async () => {
+    const db = (await dbm.getDb())!;
+    await db.insert(schema.documentChunks).values({ userId: A, documentId: a.doc, chunkIndex: 0, content: "The lecture states that the subnet has 62 usable host addresses.", tokenCount: 13, contentHash: "qa-chat-grounding-test" });
+    const llm = vi.mocked((await import("../_core/llm")).invokeLLM);
+    const reply = { id: "mock", created: 1, model: "test-model", choices: [{ index: 0, message: { role: "assistant" as const, content: "The lecture says 62 usable host addresses." }, finish_reason: "stop" }] };
+    llm.mockResolvedValueOnce(reply).mockResolvedValueOnce(reply);
+    const sent = await chat.sendChatMessage(A, { conversationId: a.conversation, documentId: a.doc, content: "How many usable host addresses?", learningMode: "step_by_step" });
+    expect((await chat.getChatConversation(A, a.conversation)).conversation.learningMode).toBe("step_by_step");
+    expect(JSON.stringify(llm.mock.calls.at(-1)?.[0].messages)).toContain("numbered reasoning steps");
+    expect(JSON.stringify(llm.mock.calls.at(-1)?.[0].messages)).toContain("62 usable host addresses");
+    const regenerated = await chat.regenerateChatMessage(A, a.conversation, "simplify");
+    expect(JSON.stringify(llm.mock.calls.at(-1)?.[0].messages)).toContain("plain language");
+    expect(JSON.stringify(llm.mock.calls.at(-1)?.[0].messages)).toContain("62 usable host addresses");
+    expect((await chat.getChatConversation(A, a.conversation)).conversation.learningMode).toBe("simplify");
+    const sources = await db.select().from(schema.messageSources).where(drizzleOps.inArray(schema.messageSources.messageId, [sent.id, regenerated.id]));
+    expect(sources).toHaveLength(2);
+    expect(sources.every(source => source.documentId === a.doc && source.userId === A)).toBe(true);
+  });
+
   it("quizzes and flashcards", async () => {
     await expect(learn.getQuiz(B, a.quiz)).rejects.toThrow(notFound);
     await expect(learn.submitQuiz(B, a.quiz, [])).rejects.toThrow(notFound);

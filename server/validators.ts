@@ -69,6 +69,6 @@ export const chatConversationInput = z.object({
   learningMode: learningModeInput.default("teach"),
   subjectId: z.number().int().positive().nullable().optional(),
 });
-export const chatMessageInput = z.object({ conversationId: z.number().int().positive(), content: z.string().trim().min(1).max(12000), documentId: z.number().int().positive().optional() });
+export const chatMessageInput = z.object({ conversationId: z.number().int().positive(), content: z.string().trim().min(1).max(12000), documentId: z.number().int().positive().optional(), learningMode: learningModeInput.optional() });
 export const quizGenerationInput = z.object({ title: z.string().trim().min(1).max(200), topic: z.string().trim().min(1).max(1000), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]).default("topic"), scopeLabel: z.string().trim().min(1).max(300).optional(), questionCount: z.number().int().min(3).max(15).default(5), difficulty: z.enum(["easy", "medium", "hard"]) });
 export const flashcardGenerationInput = z.object({ topic: z.string().trim().min(1).max(1000), subjectId: z.number().int().positive().nullable().optional(), documentId: z.number().int().positive().nullable().optional(), scopeType: z.enum(["topic", "chapter", "section", "range", "document"]).default("topic"), scopeLabel: z.string().trim().min(1).max(300).optional() });
