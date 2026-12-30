@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useSearch } from "wouter";
 
 const learningModes = [
+  ["pdf_qa", "PDF Q&A"],
   ["teach", "Teach me"],
   ["explain", "Explain"],
   ["simplify", "Simplify"],
@@ -25,10 +26,13 @@ export default function Chat() {
   const search = useSearch();
   const utils = trpc.useUtils();
   const conversations = trpc.chat.list.useQuery(undefined, { enabled: Boolean(user) });
-  const documents = trpc.documents.list.useQuery(undefined, { enabled: Boolean(user) });
+  const documents = trpc.chat.documents.useQuery(undefined, { enabled: Boolean(user) });
+  const subjects = trpc.academic.listSubjects.useQuery(undefined, { enabled: Boolean(user) });
   const [activeId, setActiveId] = useState<number | null>(null);
   const [mode, setMode] = useState<(typeof learningModes)[number][0]>("teach");
-  const [documentId, setDocumentId] = useState("");
+  const [documentIds, setDocumentIds] = useState<number[]>([]);
+  const [showDocuments, setShowDocuments] = useState(false);
+  const [documentSearch, setDocumentSearch] = useState("");
   const [subjectId, setSubjectId] = useState("");
   const sendLock = useRef(false);
   const [pending, setPending] = useState<string | null>(null);
@@ -73,6 +77,7 @@ export default function Chat() {
     if (!activeId && conversations.data?.[0]) {
       setActiveId(conversations.data[0].id);
       setMode(conversations.data[0].learningMode);
+      setDocumentIds(conversations.data[0].documentIds);
     }
   }, [activeId, conversations.data]);
 
@@ -85,6 +90,14 @@ export default function Chat() {
     ...(pending ? [{ role: "user" as const, content: pending }] : []),
   ];
 
+  const strict = mode === "pdf_qa";
+  const busy = create.isPending || send.isPending || regenerate.isPending || Boolean(pending);
+  const groups = (documents.data ?? []).filter(doc => doc.originalName.toLowerCase().includes(documentSearch.toLowerCase()) || subjects.data?.find(s => s.id === doc.subjectId)?.name.toLowerCase().includes(documentSearch.toLowerCase())).reduce((map, doc) => {
+    const group = subjects.data?.find(s => s.id === doc.subjectId)?.name ?? "Unassigned";
+    (map.get(group) ?? (map.set(group, []), map.get(group)!)).push(doc);
+    return map;
+  }, new Map<string, NonNullable<typeof documents.data>>());
+
   async function startConversation() {
     setError(null);
     try {
@@ -93,6 +106,8 @@ export default function Chat() {
         subjectId: subjectId ? Number(subjectId) : null,
       });
       setActiveId(conversation.id);
+      setDocumentIds([]);
+      setShowDocuments(mode === "pdf_qa");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not create a conversation.");
     }
@@ -100,6 +115,7 @@ export default function Chat() {
 
   async function sendMessage(content: string) {
     if (sendLock.current || create.isPending || regenerate.isPending) return;
+    if (strict && !documentIds.length) { setError("Choose at least one PDF before asking a question."); setShowDocuments(true); return; }
     sendLock.current = true;
     setPending(content);
     setError(null);
@@ -117,7 +133,7 @@ export default function Chat() {
         conversationId,
         content,
         learningMode: mode,
-        documentId: documentId ? Number(documentId) : undefined,
+        documentIds: strict ? documentIds : undefined,
       });
     } catch (caught) {
       setPending(null);
@@ -143,28 +159,15 @@ export default function Chat() {
                 Study Chat Assistant
               </h1>
               <p className="mt-1 text-[12.5px] sm:text-[13px] text-[#F8E7E7]/85">
-                Pick a learning mode or attach a lecture PDF. AI explanations may contain errors; verify calculations against the original material.
+                Use PDF Q&A for exact passages from your own documents, or a general mode for explanations, examples and practice.
               </p>
             </div>
 
             <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
-              {/* Document Grounding Selector */}
-              <div className="inline-flex min-w-0 flex-1 sm:flex-initial items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3 py-2 text-[12px] text-white backdrop-blur-xs">
-                <FileText className="h-3.5 w-3.5 shrink-0 text-[#F8E7E7]" />
-                <select
-                  value={documentId}
-                  onChange={event => setDocumentId(event.target.value)}
-                  className="w-full min-w-0 max-w-[190px] truncate bg-transparent text-[12px] font-semibold text-white outline-none [&>option]:text-[#2D1826]"
-                >
-                  <option value="">No PDF attached</option>
-                  {documents.data?.map(document => (
-                    <option key={document.id} value={document.id}>
-                      {document.originalName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
+              {strict && <button type="button" onClick={() => setShowDocuments(value => !value)} disabled={busy}
+                aria-expanded={showDocuments} className="inline-flex min-w-0 flex-1 sm:flex-initial items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-4 py-2.5 text-[12px] font-semibold text-white">
+                <FileText className="h-4 w-4 shrink-0" /> {documentIds.length ? `${documentIds.length} PDF(s) selected` : "Add PDFs"} <Plus className="h-3.5 w-3.5"/>
+              </button>}
               <button
                 onClick={startConversation}
                 disabled={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
@@ -183,7 +186,7 @@ export default function Chat() {
                 <button
                   key={value}
                   type="button"
-                  onClick={() => setMode(value)}
+                  onClick={() => { setMode(value); setError(null); if (value === "pdf_qa") setShowDocuments(true); else setShowDocuments(false); }}
                   disabled={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
                   className={`relative rounded-full px-3.5 py-1.5 text-[12px] font-semibold whitespace-nowrap transition-colors ${
                     activeMode ? "text-[#2D1826]" : "text-[#F8E7E7]/80 hover:text-white"
@@ -201,6 +204,26 @@ export default function Chat() {
               );
             })}
           </div>
+          {strict && <div className="mt-3 space-y-2">
+            <p className="text-xs text-white/85">PDF-only mode searches your selected documents and returns exact passages with document and page references. If the answer is not present, it will say so.</p>
+            {documentIds.length > 0 && <div className="flex flex-wrap gap-2">{documentIds.map(id => <button key={id} type="button" disabled={busy} onClick={() => setDocumentIds(ids => ids.filter(item => item !== id))} className="rounded-full bg-white/15 px-3 py-1.5 text-xs text-white" title="Remove PDF">{documents.data?.find(doc => doc.id === id)?.originalName ?? "Unavailable PDF"} ×</button>)}</div>}
+            {showDocuments && <div className="rounded-2xl bg-white p-3 text-[#2D1826] sm:p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-bold">Choose PDFs from all subjects ({documentIds.length}/3)</p>
+                <button type="button" onClick={() => setShowDocuments(false)} className="rounded-full bg-[#F8E7E7] px-3 py-1 text-xs font-semibold text-[#724060]">Done</button>
+              </div>
+              <input aria-label="Search PDFs" placeholder="Search PDFs or subjects" value={documentSearch} onChange={event => setDocumentSearch(event.target.value)} className="w-full rounded-lg border border-[#724060]/20 px-3 py-2 text-sm" />
+              <div className="mt-3 max-h-60 space-y-3 overflow-y-auto">
+                {documents.isLoading ? <p className="text-xs">Loading documents…</p> : documents.isError ? <p role="alert" className="text-xs">Unable to load PDFs. Please refresh.</p> : groups.size === 0 ? <p className="text-xs">No matching PDFs. Upload a PDF in your subject first.</p> : Array.from(groups, ([name, docs]) => <fieldset key={name} className="space-y-1.5">
+                  <legend className="pb-1 text-xs font-bold text-[#724060]">{name}</legend>
+                  {docs.map(doc => <label key={doc.id} className="flex cursor-pointer items-center gap-2 rounded-lg bg-[#FDF3F3] p-2 text-xs">
+                    <input type="checkbox" checked={documentIds.includes(doc.id)} disabled={busy || (!documentIds.includes(doc.id) && documentIds.length >= 3)} onChange={event => setDocumentIds(ids => event.target.checked ? [...ids, doc.id] : ids.filter(id => id !== doc.id))} />
+                    <span className="min-w-0 flex-1 break-words">{doc.originalName}</span><span className="shrink-0 text-[#724060]">{doc.pageCount ? `${doc.pageCount} pages` : "PDF"}</span>
+                  </label>)}
+                </fieldset>)}
+              </div>
+            </div>}
+          </div>}
         </header>
 
         {error && (
@@ -235,7 +258,9 @@ export default function Chat() {
                         setPending(null);
                         setActiveId(conversation.id);
                         setMode(conversation.learningMode);
-                        setDocumentId("");
+                        setDocumentIds(conversation.documentIds);
+                        setShowDocuments(false);
+                        setError(null);
                       }}
                       className={`min-w-[200px] shrink-0 lg:min-w-0 lg:w-full rounded-2xl px-3.5 py-2.5 lg:py-3 text-left transition ${
                         isSelected
@@ -297,7 +322,7 @@ export default function Chat() {
                     label="Copy Last Reply"
                   />
                   <button
-                    onClick={() => activeId && regenerate.mutate({ conversationId: activeId, learningMode: mode })}
+                    onClick={() => activeId && regenerate.mutate({ conversationId: activeId, learningMode: mode, documentIds: strict ? documentIds : undefined })}
                     disabled={create.isPending || regenerate.isPending || send.isPending || Boolean(pending)}
                     className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#FDF3F3] px-3 text-[12px] font-semibold text-[#724060] hover:bg-[#F8E7E7] cursor-pointer"
                   >
@@ -313,8 +338,8 @@ export default function Chat() {
               onSendMessage={sendMessage}
               isLoading={create.isPending || send.isPending || regenerate.isPending || Boolean(pending)}
               height="calc(100dvh - 320px)"
-              placeholder="Ask about a concept, formula derivation, or practice question…"
-              emptyStateMessage="Begin a focused study conversation"
+              placeholder={strict ? "Ask one question about your selected PDFs…" : "Ask about a concept, formula derivation, or practice question…"}
+              emptyStateMessage={strict ? "Select a PDF and ask a question" : "Begin a focused study conversation"}
               className="rounded-2xl border-[#F8E7E7] shadow-none"
             />
           </section>

@@ -48,34 +48,10 @@ async function searchDomain(query: string, domain: "reddit.com" | "quora.com", k
 }
 
 function buildFallbackCommunityLinks(topic: string): CommunityPerspective[] {
-  const cleanTopic = topic.trim() || "Academic Topic";
-  const encodedReddit = encodeURIComponent(cleanTopic);
-  const quoraSlug = cleanTopic.replace(/\s+/g, "-");
+  const encoded = encodeURIComponent(topic.trim() || "Academic Topic");
   return [
-    {
-      source: "Reddit",
-      title: `r/askscience — Scientific breakdown, theoretical foundations, and peer discussion on ${cleanTopic}`,
-      url: `https://www.reddit.com/r/askscience/search/?q=${encodedReddit}&restrict_sr=1`,
-      snippet: `In-depth explanations from domain researchers and graduate students covering the mechanisms, mathematical intuition, and common misconceptions surrounding ${cleanTopic}.`,
-    },
-    {
-      source: "Quora",
-      title: `What are the most important foundational principles and real-world applications of ${cleanTopic}?`,
-      url: `https://www.quora.com/search?q=${encodeURIComponent(cleanTopic)}`,
-      snippet: `Detailed answers from university professors, engineers, and practitioners explaining how ${cleanTopic} works from first principles and how to study it effectively.`,
-    },
-    {
-      source: "Reddit",
-      title: `r/GradSchool & Academic Threads — How students and researchers master ${cleanTopic}`,
-      url: `https://www.reddit.com/search/?q=${encodeURIComponent(cleanTopic + " explained study guide")}`,
-      snippet: `Community-curated textbook recommendations, lecture notes, problem-solving strategies, and exam preparation advice for mastering ${cleanTopic}.`,
-    },
-    {
-      source: "Quora",
-      title: `What are the biggest misconceptions students have when learning ${cleanTopic}?`,
-      url: `https://www.quora.com/topic/${encodeURIComponent(quoraSlug)}`,
-      snippet: `Expert synthesis comparing theoretical models with empirical results, highlighting key distinctions and advanced research directions in ${cleanTopic}.`,
-    },
+    { source: "Reddit", title: "Search Reddit discussions", url: `https://www.reddit.com/search/?q=${encoded}`, snippet: "Search link only; no actual discussion or viewpoint was retrieved." },
+    { source: "Quora", title: "Search Quora discussions", url: `https://www.quora.com/search?q=${encoded}`, snippet: "Search link only; no actual discussion or viewpoint was retrieved." },
   ];
 }
 

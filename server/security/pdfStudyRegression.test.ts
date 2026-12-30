@@ -60,7 +60,7 @@ describe("progress and research evidence",()=>{
   });
   it("only accepts actual retrieved DOI records and prevents unknown inline reference IDs",()=>{
     const refs=normalizeResearchReferences({message:{items:[{DOI:"10.1234/example",title:["Network standards"],abstract:"<jats:p>Study results.</jats:p>"},{DOI:"javascript:alert(1)",title:["Invalid"]},{DOI:"10.1234/example",title:["Duplicate"]}]}});
-    expect(refs).toEqual([{id:"R1",title:"Network standards",url:"https://doi.org/10.1234/example",evidence:"Study results."}]);
+    expect(refs).toEqual([{id:"R1",title:"Network standards",url:"https://doi.org/10.1234/example",evidence:"Study results.",kind:"abstract"}]);
     expect(validateReferenceMarkers("Claim [R1]",refs)).toBe(true);
     expect(validateReferenceMarkers("Claim [R2]",refs)).toBe(false);
   });

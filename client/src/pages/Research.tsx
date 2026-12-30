@@ -51,7 +51,16 @@ type Board = {
   misconceptions?: string[];
   verificationChecklist?: string[];
   limitations?: string[];
-  retrievedReferences?: Array<{id:string;title:string;url:string;evidence:string}>;
+  retrievedReferences?: Array<{id:string;title:string;url:string;evidence:string;kind?:string;year?:number;authors?:string;publisher?:string}>;
+  reportVersion?: number;
+  retrievalSummary?: { retrievedAt: string; total: number; textCount: number; academicAbstracts: number; backgroundSources: number; publicSnippets: number; evidenceCoverage: Record<string, string[]> };
+  keyFeatures?: Concept[];
+  workedExample?: string;
+  perspectives?: Array<{position:string;explanation:string;caveat:string}>;
+  benefits?: string[];
+  tradeoffs?: string[];
+  openQuestions?: string[];
+  conclusion?: string;
 };
 
 function strings(value: unknown): string[] { 
@@ -220,7 +229,7 @@ export default function Research() {
       parts.push(`Current Ecosystem and Active Pioneers: ${resolved.presentAndContributors}.`);
     }
     if (resolved.futureOutlook) {
-      parts.push(`Future Horizon and Breakthrough Trajectory: ${resolved.futureOutlook}.`);
+      parts.push(`Future Horizon and Possible Directions & Uncertainty: ${resolved.futureOutlook}.`);
     }
 
     // Section 4.0 Research Objectives & Questions
@@ -280,6 +289,14 @@ export default function Research() {
       );
     }
 
+    if (projectBoard.workedExample) parts.push("Worked example: " + projectBoard.workedExample);
+    for (const feature of concepts(projectBoard.keyFeatures)) parts.push(feature.name + ": " + feature.explanation);
+    for (const view of projectBoard.perspectives ?? []) parts.push("Perspective: " + view.position + ". " + view.explanation + " Caveat: " + view.caveat);
+    for (const [label, items] of [["Benefits",projectBoard.benefits],["Trade-offs",projectBoard.tradeoffs],["Open questions",projectBoard.openQuestions],["Limitations",projectBoard.limitations]] as const) {
+      if (items?.length) parts.push(label + ": " + items.join(". "));
+    }
+    if (projectBoard.conclusion) parts.push("Conclusion: " + projectBoard.conclusion);
+    if (projectBoard.retrievedReferences?.length) parts.push("Retrieved references: " + projectBoard.retrievedReferences.map(ref => `[${ref.id}] ${ref.title} ${ref.url}`).join(". "));
     return parts.filter(Boolean).join(" ");
   }, [
     brief?.title,
@@ -296,6 +313,7 @@ export default function Research() {
     parsedObjectives,
     studyQuestions,
     keyConcepts,
+    projectBoard,
     projectBoard.methodology,
     projectBoard.applications,
     projectBoard.misconceptions,
@@ -542,7 +560,7 @@ export default function Research() {
                       <div>
                         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FDF3F3] px-3 py-1 text-[10.5px] font-bold uppercase tracking-[.14em] text-[#724060]">
                           <Sparkles className="h-3 w-3 text-[#A070A1]" />
-                          {brief.status === "ready" ? "Research Paper Ready" : "Synthesis in Progress"}
+                          {brief.status === "ready" ? "Research Paper Ready" : brief.status === "failed" ? "Generation failed" : "Synthesis in Progress"}
                         </span>
                         <h2 className="mt-2.5 text-[26px] font-bold tracking-tight text-[#2D1826] sm:text-[32px]">
                           {brief.title}
@@ -575,7 +593,7 @@ export default function Research() {
                         </button>
                         <button 
                           onClick={saveResearchDocument} 
-                          disabled={exportDocument.isPending} 
+                          disabled={exportDocument.isPending || brief.status !== "ready"}
                           className="inline-flex h-10 items-center justify-center gap-2 rounded-full border border-[#724060]/15 bg-[#FDF3F3] px-4 text-[12px] font-bold text-[#724060] disabled:opacity-60 transition hover:bg-[#F8E7E7] cursor-pointer"
                         >
                           <FileText className="h-4 w-4" />
@@ -647,6 +665,12 @@ export default function Research() {
                         </div>
                       </header>
 
+                      {projectBoard.retrievalSummary && <section aria-label="Evidence coverage" className="mt-5 rounded-xl border border-[#724060]/20 bg-[#FDF3F3] p-4 text-[#724060]">
+                        <h3 className="text-sm font-bold">Evidence coverage</h3>
+                        <p className="mt-1 text-xs leading-5">{projectBoard.retrievalSummary.total} retrieved records · {projectBoard.retrievalSummary.academicAbstracts} academic abstracts · {projectBoard.retrievalSummary.backgroundSources} background sources · {projectBoard.retrievalSummary.publicSnippets} public discussion snippets.</p>
+                        <p className="mt-1 text-xs leading-5">{projectBoard.retrievalSummary.textCount ? "Inline [R#] references identify retrieved source text, not independently verified full-text papers." : "No source text was available. This is an unverified AI-generated study guide."}</p>
+                        {projectBoard.retrievalSummary.evidenceCoverage && <div className="mt-2 flex flex-wrap gap-1.5">{Object.entries(projectBoard.retrievalSummary.evidenceCoverage).map(([section, refs]) => <span key={section} className="rounded-md border border-[#724060]/15 bg-white px-2 py-1 text-[10px]">{section === "howItWorks" ? "Mechanism" : section}: {refs.length ? refs.join(", ") : "No source cited"}</span>)}</div>}
+                      </section>}
                       {/* Section 1.0 Definition & Scope */}
                       <section className="mt-8 border-b border-[#F8E7E7] pb-8">
                         <div className="flex items-center gap-2">
@@ -731,7 +755,7 @@ export default function Research() {
                               <Users className="h-4 w-4" />
                               <span className="text-[10px] font-bold uppercase tracking-[.14em]">3.2 Current Ecosystem (Present)</span>
                             </div>
-                            <h5 className="mt-2 text-[13px] font-bold text-[#724060]">Active Pioneers & Institutions</h5>
+                            <h5 className="mt-2 text-[13px] font-bold text-[#724060]">Current Understanding & Evidence</h5>
                             <div className="mt-2 text-[12px] leading-5 text-[#724060]">
                               {resolved.presentAndContributors ? (
                                 <MathRenderer content={resolved.presentAndContributors} />
@@ -746,7 +770,7 @@ export default function Research() {
                               <Compass className="h-4 w-4" />
                               <span className="text-[10px] font-bold uppercase tracking-[.14em]">3.3 Future Horizon (Future)</span>
                             </div>
-                            <h5 className="mt-2 text-[13px] font-bold text-[#724060]">Breakthrough Trajectory</h5>
+                            <h5 className="mt-2 text-[13px] font-bold text-[#724060]">Possible Directions & Uncertainty</h5>
                             <div className="mt-2 text-[12px] leading-5 text-[#724060]/90">
                               {resolved.futureOutlook ? (
                                 <MathRenderer content={resolved.futureOutlook} />
@@ -757,6 +781,29 @@ export default function Research() {
                           </div>
                         </div>
                       </section>
+
+                      {projectBoard.reportVersion === 2 && <>
+                        <section className="mt-8 border-b border-[#F8E7E7] pb-8 text-[#724060]">
+                          <h3 className="text-[16px] font-bold">Key features & a worked example</h3>
+                          <div className="mt-3 grid gap-3 sm:grid-cols-2">{concepts(projectBoard.keyFeatures).map(feature => <div key={feature.name} className="rounded-lg border border-[#F8E7E7] bg-[#FDF3F3] p-4">
+                            <h4 className="text-sm font-bold">{feature.name}</h4><div className="mt-1 text-[13px] leading-6"><MathRenderer content={feature.explanation}/></div>
+                          </div>)}</div>
+                          {projectBoard.workedExample && <div className="mt-4 rounded-lg border border-[#724060]/15 p-4"><h4 className="text-sm font-bold">Worked example</h4><div className="mt-2 text-[13px] leading-6"><MathRenderer content={projectBoard.workedExample}/></div></div>}
+                        </section>
+                        <section className="mt-8 border-b border-[#F8E7E7] pb-8 text-[#724060]">
+                          <h3 className="text-[16px] font-bold">Perspectives, debates & evidence</h3>
+                          <p className="mt-1 text-xs">Different perspectives or analytical lenses; not a survey of public opinion.</p>
+                          <div className="mt-4 space-y-3">{(projectBoard.perspectives ?? []).map((perspective, index) => <div key={index} className="rounded-lg border border-[#F8E7E7] p-4">
+                            <h4 className="text-sm font-bold">{perspective.position}</h4><div className="mt-2 text-[13px] leading-6"><MathRenderer content={perspective.explanation}/></div><div className="mt-2 rounded-md bg-[#FDF3F3] p-2.5 text-xs leading-5"><strong>Evidence limits:</strong> <MathRenderer content={perspective.caveat} inline/></div>
+                          </div>)}</div>
+                          <div className="mt-4 grid gap-4 sm:grid-cols-2">{([["Benefits & strengths",projectBoard.benefits],["Trade-offs & risks",projectBoard.tradeoffs]] as const).map(([title, items]) => <div key={title} className="rounded-lg bg-[#FDF3F3] p-4">
+                            <h4 className="text-sm font-bold">{title}</h4><ul className="mt-2 list-disc space-y-2 pl-4 text-[13px] leading-5">{strings(items).map((item,index)=><li key={index}><MathRenderer content={item}/></li>)}</ul>
+                          </div>)}</div>
+                          <h4 className="mt-5 text-sm font-bold">Unresolved questions & research gaps</h4>
+                          <ul className="mt-2 list-disc space-y-2 pl-4 text-[13px] leading-6">{strings(projectBoard.openQuestions).map((item,index)=><li key={index}><MathRenderer content={item}/></li>)}</ul>
+                          {projectBoard.conclusion && <div className="mt-5 rounded-lg border-l-4 border-[#724060] bg-[#F8E7E7]/50 p-4"><h4 className="text-sm font-bold">Conclusion</h4><div className="mt-2 text-[13px] leading-6"><MathRenderer content={projectBoard.conclusion}/></div></div>}
+                        </section>
+                      </>}
 
                       {/* Section 4.0 Research Objectives & Investigative Questions */}
                       {(parsedObjectives.length > 0 || studyQuestions.length > 0) && (
@@ -1027,12 +1074,12 @@ export default function Research() {
 
                   {Boolean(projectBoard.retrievedReferences?.length) && (
                     <section className="mt-6 border border-[#F8E7E7] bg-white p-5 shadow-sm">
-                      <h3 className="text-[14px] font-bold">Retrieved academic references</h3>
-                      <p className="mt-1 text-xs text-[#724060]">Crossref bibliographic records and available abstracts. Verify claims against the full publications.</p>
+                      <h3 className="text-[14px] font-bold">Retrieved references & source evidence</h3>
+                      <p className="mt-1 text-xs text-[#724060]">Available academic abstracts, bibliographic records, tertiary background and discussion snippets. These are not full-text verification.</p>
                       <ul className="mt-3 space-y-3">
                         {projectBoard.retrievedReferences?.map(ref => <li key={ref.id} className="text-xs leading-5 text-[#724060]">
                           <a href={safeExternalUrl(ref.url)} target="_blank" rel="noopener noreferrer" className="font-semibold underline">[{ref.id}] {ref.title}</a>
-                          <details><summary className="cursor-pointer">Retrieved evidence</summary><p>{ref.evidence}</p></details>
+                          <p className="mt-1 text-[11px]">{[ref.kind?.replace(/_/g," "),ref.authors,ref.year,ref.publisher].filter(Boolean).join(" · ")}</p><details><summary className="cursor-pointer">Retrieved evidence</summary><p>{ref.evidence}</p></details>
                         </li>)}
                       </ul>
                     </section>
@@ -1126,7 +1173,7 @@ export default function Research() {
                 <p className="text-[10px] font-bold uppercase tracking-[.16em] text-[#A070A1]">New research paper</p>
                 <h2 className="mt-2 text-[25px] font-bold tracking-[-.04em] text-[#724060]">What would you like to investigate?</h2>
                 <p className="mt-2 text-[13px] leading-5 text-[#A070A1]">
-                  StudentGPT will generate an AI-assisted study guide. Suggested resources and claims still require independent verification.
+                  Enter a topic to receive one integrated study report: foundations, how it works, history, current evidence, competing perspectives, practical examples, benefits, trade-offs, future directions and references.
                 </p>
                 <div className="mt-6 space-y-4">
                   <label className="block text-[12px] font-bold text-[#724060]">
