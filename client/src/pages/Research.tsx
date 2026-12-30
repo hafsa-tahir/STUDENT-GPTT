@@ -53,7 +53,7 @@ type Board = {
   limitations?: string[];
   retrievedReferences?: Array<{id:string;title:string;url:string;evidence:string;kind?:string;year?:number;authors?:string;publisher?:string}>;
   reportVersion?: number;
-  retrievalSummary?: { retrievedAt: string; total: number; textCount: number; academicAbstracts: number; backgroundSources: number; publicSnippets: number; evidenceCoverage: Record<string, string[]> };
+  retrievalSummary?: { retrievedAt: string; total: number; textCount: number; academicAbstracts: number; backgroundSources: number; institutionalSources?: number; publicSnippets: number; evidenceCoverage: Record<string, string[]> };
   keyFeatures?: Concept[];
   workedExample?: string;
   perspectives?: Array<{position:string;explanation:string;caveat:string}>;
@@ -474,7 +474,7 @@ export default function Research() {
                   Build an AI-assisted study guide for any topic.
                 </h1>
                 <p className="mt-2 text-[13px] sm:text-[13.5px] leading-6 text-[#F8E7E7]/85">
-                  Transforms any inquiry into a structured scholarly paper: formal definitions, operational mechanisms, past-present-future landscape, research objectives, verified videos, and downloadable papers.
+                  Transforms any inquiry into a structured scholarly paper: formal definitions, operational mechanisms, past-present-future landscape, research objectives, topic-matched videos, and downloadable papers.
                 </p>
                 <div className="mt-4">
                   <button
@@ -667,7 +667,7 @@ export default function Research() {
 
                       {projectBoard.retrievalSummary && <section aria-label="Evidence coverage" className="mt-5 rounded-xl border border-[#724060]/20 bg-[#FDF3F3] p-4 text-[#724060]">
                         <h3 className="text-sm font-bold">Evidence coverage</h3>
-                        <p className="mt-1 text-xs leading-5">{projectBoard.retrievalSummary.total} retrieved records · {projectBoard.retrievalSummary.academicAbstracts} academic abstracts · {projectBoard.retrievalSummary.backgroundSources} background sources · {projectBoard.retrievalSummary.publicSnippets} public discussion snippets.</p>
+                        <p className="mt-1 text-xs leading-5">{projectBoard.retrievalSummary.total} retrieved records · {projectBoard.retrievalSummary.academicAbstracts} academic abstracts · {projectBoard.retrievalSummary.backgroundSources} background sources · {projectBoard.retrievalSummary.institutionalSources ?? 0} institutional snippets · {projectBoard.retrievalSummary.publicSnippets} public discussion snippets.</p>
                         <p className="mt-1 text-xs leading-5">{projectBoard.retrievalSummary.textCount ? "Inline [R#] references identify retrieved source text, not independently verified full-text papers." : "No source text was available. This is an unverified AI-generated study guide."}</p>
                         {projectBoard.retrievalSummary.evidenceCoverage && <div className="mt-2 flex flex-wrap gap-1.5">{Object.entries(projectBoard.retrievalSummary.evidenceCoverage).map(([section, refs]) => <span key={section} className="rounded-md border border-[#724060]/15 bg-white px-2 py-1 text-[10px]">{section === "howItWorks" ? "Mechanism" : section}: {refs.length ? refs.join(", ") : "No source cited"}</span>)}</div>}
                       </section>}
@@ -1075,7 +1075,7 @@ export default function Research() {
                   {Boolean(projectBoard.retrievedReferences?.length) && (
                     <section className="mt-6 border border-[#F8E7E7] bg-white p-5 shadow-sm">
                       <h3 className="text-[14px] font-bold">Retrieved references & source evidence</h3>
-                      <p className="mt-1 text-xs text-[#724060]">Available academic abstracts, bibliographic records, tertiary background and discussion snippets. These are not full-text verification.</p>
+                      <p className="mt-1 text-xs text-[#724060]">Available academic abstracts, bibliographic records, tertiary background, institutional snippets and public discussion snippets. These are not full-text verification.</p>
                       <ul className="mt-3 space-y-3">
                         {projectBoard.retrievedReferences?.map(ref => <li key={ref.id} className="text-xs leading-5 text-[#724060]">
                           <a href={safeExternalUrl(ref.url)} target="_blank" rel="noopener noreferrer" className="font-semibold underline">[{ref.id}] {ref.title}</a>

@@ -2,7 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { researchBriefs, researchExports, researchSources, topics } from "../drizzle/schema";
 import { invokeLLM, safeParseJSON } from "./_core/llm";
 import { assertOwnedSubject, getDb } from "./db";
-import { searchCommunityPerspectives } from "./serpapiService";
+import { searchCommunityPerspectives, searchInstitutionalSources } from "./serpapiService";
 import { storageGetSignedUrl, storagePut } from "./storage";
 import { searchResearchVideos } from "./youtubeService";
 import { safeFetch, SafeFetchError } from "./security/ssrf";
@@ -158,11 +158,16 @@ export async function synthesizeResearchBrief(userId: number, briefId: number) {
   await db.update(researchBriefs).set({ status: "generating", failureReason: null }).where(and(eq(researchBriefs.id, briefId), eq(researchBriefs.userId, userId)));
   try {
     const title = loaded.brief.title;
-    const [academic, publicViews] = await Promise.all([
+    const [academic, institutions, publicViews] = await Promise.all([
       retrieveResearchReferences(title),
+      searchInstitutionalSources(title),
       searchCommunityPerspectives(title).catch(() => []),
     ]);
     const references: ResearchReference[] = [...academic];
+    for (const source of institutions) {
+      if (references.some(ref=>ref.url===source.url)) continue;
+      references.push({ id:`R${references.length+1}`, title:source.title, url:source.url, evidence:source.snippet, kind:"institutional_snippet", publisher:source.publisher });
+    }
     for (const view of publicViews.filter(view => view.snippet.length >= 60 && !view.snippet.startsWith("Search link only;")).slice(0, 3)) {
       if (!/^https:\/\//i.test(view.url)) continue;
       references.push({ id: `R${references.length + 1}`, title: view.title.slice(0, 280), url: view.url, evidence: view.snippet.slice(0, 900), kind: "search_snippet", publisher: view.source });
@@ -198,13 +203,13 @@ export async function synthesizeResearchBrief(userId: number, briefId: number) {
     const boardContent = {
       reportVersion: 2,
       retrievedReferences: references,
-      retrievalSummary: { retrievedAt: new Date().toISOString(), total: references.length, textCount, academicAbstracts: references.filter(r => r.kind === "abstract").length, backgroundSources: references.filter(r => r.kind === "background").length, publicSnippets: references.filter(r => r.kind === "search_snippet").length, evidenceCoverage },
+      retrievalSummary: { retrievedAt: new Date().toISOString(), total: references.length, textCount, academicAbstracts: references.filter(r => r.kind === "abstract").length, backgroundSources: references.filter(r => r.kind === "background").length, institutionalSources: references.filter(r => r.kind === "institutional_snippet").length, publicSnippets: references.filter(r => r.kind === "search_snippet").length, evidenceCoverage },
       topicType: foundation.topicType, definition: foundation.definition, description: foundation.overview, howItWorks: foundation.howItWorks,
       pastSummary: evidenceCaveat(foundation.pastSummary, references, true), presentAndContributors: evidenceCaveat(foundation.presentAndContributors, references, true), futureOutlook: foundation.futureOutlook,
       keyFeatures: foundation.keyFeatures, workedExample: foundation.workedExample, perspectives: analysis.perspectives, benefits: analysis.benefits, tradeoffs: analysis.tradeoffs, openQuestions: analysis.openQuestions, conclusion: analysis.conclusion,
       quote: null, projectFocus: foundation.definition, objectives: analysis.objectives, methodology: analysis.methodology, applications: analysis.applications, misconceptions: analysis.misconceptions,
       verificationChecklist: ["Consult the cited publication or original source for its methods and conclusions.", "Treat future scenarios and unsupported historical/current details as provisional, not established facts."],
-      limitations: [...analysis.limitations, textCount ? "Retrieved evidence consists of available abstracts, background extracts and search snippets, not independently read full publications. Inline markers identify supplied text; they do not guarantee that every interpretation is correct." : "No source text was retrieved. This is an AI-generated study guide, not a verified or citable research paper."],
+      limitations: [...analysis.limitations, textCount ? "Retrieved evidence consists of available abstracts, background extracts, institutional search snippets and public discussion snippets, not independently read full publications. Inline markers identify supplied text; they do not guarantee that every interpretation is correct." : "No source text was retrieved. This is an AI-generated study guide, not a verified or citable research paper."],
     };
     await db.update(researchBriefs).set({ status:"ready", overview:foundation.overview, keyConcepts:analysis.keyConcepts, studyQuestions:analysis.studyQuestions, actionPlan:analysis.actionPlan, boardContent, model:foundationResult.model, failureReason:null }).where(and(eq(researchBriefs.id, briefId), eq(researchBriefs.userId, userId)));
     return getResearchBrief(userId, briefId);

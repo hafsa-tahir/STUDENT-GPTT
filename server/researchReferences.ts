@@ -1,6 +1,6 @@
 /** Bounded retrieval from fixed public APIs. A retrieved record is not proof that the
  * full publication was read or independently verified. No model-generated links are used. */
-export type ResearchReference = { id: string; title: string; url: string; evidence: string; kind?: "abstract" | "metadata" | "background" | "search_snippet"; year?: number; authors?: string; publisher?: string };
+export type ResearchReference = { id: string; title: string; url: string; evidence: string; kind?: "abstract" | "metadata" | "background" | "institutional_snippet" | "search_snippet"; year?: number; authors?: string; publisher?: string };
 const plain = (v: unknown) => typeof v === "string" ? v.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim() : "";
 const metadataOnly = "Bibliographic metadata only; no abstract supplied.";
 
@@ -98,7 +98,8 @@ export function validateEvidenceMarkers(text: string, refs: ResearchReference[])
  * records separately for the bibliography, but never invite citations to metadata-only sources.
  * A bounded evidence pack also fits the context and rate limits of smaller fallback providers. */
 export function selectResearchPromptEvidence(refs: ResearchReference[]): ResearchReference[] {
-  return refs.filter(hasTextEvidence).slice(0, 6).map(ref => ({
+  const priority = (ref: ResearchReference) => ref.kind === "abstract" ? 4 : ref.kind === "institutional_snippet" ? 3 : ref.kind === "background" ? 2 : 1;
+  return refs.filter(hasTextEvidence).sort((a,b)=>priority(b)-priority(a)).slice(0, 6).map(ref => ({
     ...ref, title: ref.title.slice(0, 180), authors: ref.authors?.slice(0, 120), evidence: ref.evidence.slice(0, 650),
   }));
 }
