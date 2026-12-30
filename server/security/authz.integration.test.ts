@@ -193,6 +193,38 @@ describe.skipIf(!enabled)("cross-user access is rejected (two isolated users)", 
     expect(sources.every(source => source.documentId === a.doc && source.userId === A)).toBe(true);
   });
 
+  it("strict PDF tutor saves selection, refuses cross-user files and renders only verified passages", async () => {
+    const db = (await dbm.getDb())!;
+    const quote = "The /26 subnet mask is 255.255.255.192.";
+    await db.update(schema.documents).set({ extractedText: "[Page 2]\nA lecture about IPv4 subnetting explains the network prefix. " + quote }).where(drizzleOps.eq(schema.documents.id, a.doc));
+    const llm = vi.mocked((await import("../_core/llm")).invokeLLM);
+    const before = llm.mock.calls.length;
+    await expect(chat.createChatConversation(B, { learningMode:"pdf_qa", documentIds:[a.doc] })).rejects.toThrow(notFound);
+    expect(llm.mock.calls.length).toBe(before);
+    expect((await chat.listTutorDocuments(B)).some(d=>d.id===a.doc)).toBe(false);
+    expect((await chat.listTutorDocuments(A)).some(d=>d.id===a.doc)).toBe(true);
+    const thread=await chat.createChatConversation(A,{learningMode:"pdf_qa",documentIds:[a.doc]});
+    expect(thread.learningMode).toBe("pdf_qa");
+    expect(thread.documentIds).toEqual([a.doc]);
+    const reply=(content:string)=>({id:"mock",created:1,model:"test-model",choices:[{index:0,message:{role:"assistant" as const,content},finish_reason:"stop"}]});
+    llm.mockResolvedValueOnce(reply(JSON.stringify({notFound:false,citations:[{id:1,quote}],answer:"Invented calculation: 11111100"})));
+    const sent=await chat.sendChatMessage(A,{conversationId:thread.id,content:"What is the subnet mask?"});
+    expect(sent.content).toContain(quote);
+    expect(sent.content).toContain("page 2");
+    expect(sent.content).not.toContain("11111100");
+    expect((await chat.getChatConversation(A,thread.id)).messages.every(m=>m.role!=="system")).toBe(true);
+    expect((await chat.listChatConversations(A)).find(c=>c.id===thread.id)?.documentIds).toEqual([a.doc]);
+    llm.mockResolvedValueOnce(reply(JSON.stringify({notFound:true,citations:[]})));
+    const missing=await chat.regenerateChatMessage(A,thread.id);
+    expect(missing.content).toContain("couldn't find a supported answer");
+    expect((await chat.getChatConversation(A,thread.id)).conversation.documentIds).toEqual([a.doc]);
+    llm.mockResolvedValueOnce(reply("The general explanation is independent of the PDF."));
+    await chat.regenerateChatMessage(A,thread.id,"step_by_step");
+    expect((await chat.getChatConversation(A,thread.id)).conversation.learningMode).toBe("step_by_step");
+    expect((await chat.getChatConversation(A,thread.id)).conversation.documentIds).toEqual([]);
+    expect(JSON.stringify(llm.mock.calls.at(-1)?.[0].messages)).not.toContain("PDF evidence finder");
+  });
+
   it("quizzes and flashcards", async () => {
     await expect(learn.getQuiz(B, a.quiz)).rejects.toThrow(notFound);
     await expect(learn.submitQuiz(B, a.quiz, [])).rejects.toThrow(notFound);

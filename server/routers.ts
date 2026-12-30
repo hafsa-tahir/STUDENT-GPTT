@@ -1,6 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import { availableChatModels, createChatConversation, getChatConversation, listChatConversations, regenerateChatMessage, sendChatMessage } from "./chatService";
+import { availableChatModels, createChatConversation, getChatConversation, listChatConversations, listTutorDocuments, regenerateChatMessage, sendChatMessage } from "./chatService";
 import { deletePrivateDocument, listPrivateDocuments, updateDocumentSubject } from "./documentService";
 import { generateFlashcards, generateQuiz, getQuiz, listFlashcardReviewHistory, listFlashcards, listQuizAttemptHistory, reviewFlashcard, submitQuiz } from "./learningArtifactsService";
 import { addResearchSource, createResearchBrief, createResearchBriefFromTopic, exportResearchBrief, getResearchBrief, getResearchExportDownload, listResearchBriefs, listResearchExports, summarizeSourceUrl, synthesizeResearchBrief } from "./researchService";
@@ -15,7 +15,7 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { limitedProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { createCourse, createStudyPlan, createStudyPlanItem, createStudySession, createSubject, createTopic, deleteCourse, deleteStudyPlan, deleteSubject, deleteTopic, ensureProfile, getDashboardData, getSubjectActivities, listCourses, listStudyPlans, listSubjects, listTopics, recordActiveStudyTime, toggleStudyPlanItem, updateCourse, updateProfile, updateStudyPlan, updateStudyPlanItem, updateStudySession, updateSubject, updateTopic } from "./db";
-import { httpUrl, chatConversationInput, chatMessageInput, courseInput, flashcardGenerationInput, learningModeInput, profileInput, quizGenerationInput, studyPlanInput, studyPlanItemInput, studySessionInput, subjectInput, topicInput } from "./validators";
+import { httpUrl, chatDocumentIdsInput, chatConversationInput, chatMessageInput, courseInput, flashcardGenerationInput, learningModeInput, profileInput, quizGenerationInput, studyPlanInput, studyPlanItemInput, studySessionInput, subjectInput, topicInput } from "./validators";
 
 function toApiError(error: unknown): never {
   if (error instanceof TRPCError) throw error;
@@ -74,12 +74,13 @@ export const appRouter = router({
     updateSession: protectedProcedure.input(z.object({ id: z.number().int().positive(), data: studySessionInput.partial() })).mutation(async ({ ctx, input }) => { try { return await updateStudySession(ctx.user.id, input.id, input.data); } catch (error) { return toApiError(error); } }),
   }),
   chat: router({
+    documents: protectedProcedure.query(async ({ ctx }) => { try { return await listTutorDocuments(ctx.user.id); } catch (error) { return toApiError(error); } }),
     list: protectedProcedure.query(async ({ ctx }) => { try { return await listChatConversations(ctx.user.id); } catch (error) { return toApiError(error); } }),
     models: protectedProcedure.query(async () => { try { return await availableChatModels(); } catch (error) { return toApiError(error); } }),
     create: protectedProcedure.input(chatConversationInput).mutation(async ({ ctx, input }) => { try { return await createChatConversation(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
     get: protectedProcedure.input(z.object({ conversationId: z.number().int().positive() })).query(async ({ ctx, input }) => { try { return await getChatConversation(ctx.user.id, input.conversationId); } catch (error) { return toApiError(error); } }),
     send: limitedProcedure("aiChat").input(chatMessageInput).mutation(async ({ ctx, input }) => { try { return await sendChatMessage(ctx.user.id, input); } catch (error) { return toApiError(error); } }),
-    regenerate: limitedProcedure("aiChat").input(z.object({ conversationId: z.number().int().positive(), learningMode: learningModeInput.optional() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId, input.learningMode); } catch (error) { return toApiError(error); } }),
+    regenerate: limitedProcedure("aiChat").input(z.object({ conversationId: z.number().int().positive(), learningMode: learningModeInput.optional(), documentIds: chatDocumentIdsInput.optional() })).mutation(async ({ ctx, input }) => { try { return await regenerateChatMessage(ctx.user.id, input.conversationId, input.learningMode, input.documentIds); } catch (error) { return toApiError(error); } }),
   }),
   documents: router({
     list: protectedProcedure
