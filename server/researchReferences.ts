@@ -98,8 +98,19 @@ export function validateEvidenceMarkers(text: string, refs: ResearchReference[])
  * records separately for the bibliography, but never invite citations to metadata-only sources.
  * A bounded evidence pack also fits the context and rate limits of smaller fallback providers. */
 export function selectResearchPromptEvidence(refs: ResearchReference[]): ResearchReference[] {
-  const priority = (ref: ResearchReference) => ref.kind === "abstract" ? 4 : ref.kind === "institutional_snippet" ? 3 : ref.kind === "background" ? 2 : 1;
-  return refs.filter(hasTextEvidence).sort((a,b)=>priority(b)-priority(a)).slice(0, 6).map(ref => ({
+  const usable = refs.filter(hasTextEvidence);
+  const academic = usable.filter(ref=>ref.kind==="abstract");
+  const institutions = usable.filter(ref=>ref.kind==="institutional_snippet");
+  const background = usable.filter(ref=>ref.kind==="background");
+  const other = usable.filter(ref=>!["abstract","institutional_snippet","background"].includes(ref.kind??""));
+  // Balance specific studies with explanatory institutional sources; context
+  // must cover the subject, not just the most recent narrow research angle.
+  const chosen = [...academic.slice(0,3), ...institutions.slice(0,2), ...background.slice(0,1)];
+  for (const ref of [...institutions,...academic,...background,...other]) {
+    if (chosen.length>=6) break;
+    if (!chosen.some(item=>item.id===ref.id)) chosen.push(ref);
+  }
+  return chosen.slice(0,6).map(ref => ({
     ...ref, title: ref.title.slice(0, 180), authors: ref.authors?.slice(0, 120), evidence: ref.evidence.slice(0, 650),
   }));
 }

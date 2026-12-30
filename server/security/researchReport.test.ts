@@ -56,6 +56,8 @@ describe("evidence-based research reports",()=>{
     expect(referenceContext(mixed)).not.toContain("[R2]");
     const sources = [{...refs[0],id:"R30",kind:"search_snippet" as const},{...refs[0],id:"R31",kind:"institutional_snippet" as const}];
     expect(selectResearchPromptEvidence(sources).map(r=>r.id)).toEqual(["R31","R30"]);
+    const wide = [...Array.from({length:8},(_,i)=>({...refs[0],id:`A${i}` })), ...Array.from({length:4},(_,i)=>({...refs[0],id:`I${i}`,kind:"institutional_snippet" as const})), {...refs[0],id:"W1",kind:"background" as const}];
+    expect(selectResearchPromptEvidence(wide).map(r=>r.id)).toEqual(["A0","A1","A2","I0","I1","W1"]);
     expect(referenceContext([refs[1]])).toContain("No source text available");
   });
   it("rejects unrelated or unsafe background URLs",()=>{
