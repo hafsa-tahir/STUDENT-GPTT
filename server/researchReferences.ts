@@ -94,7 +94,17 @@ export function validateEvidenceMarkers(text: string, refs: ResearchReference[])
   const known = new Set(refs.filter(hasTextEvidence).map(r => r.id));
   return [...text.matchAll(/\[(R\d+)\]/g)].every(match => known.has(match[1]));
 }
+/** Keep only actual source text in the generation prompt. Preserve all retrieved
+ * records separately for the bibliography, but never invite citations to metadata-only sources.
+ * A bounded evidence pack also fits the context and rate limits of smaller fallback providers. */
+export function selectResearchPromptEvidence(refs: ResearchReference[]): ResearchReference[] {
+  return refs.filter(hasTextEvidence).slice(0, 6).map(ref => ({
+    ...ref, title: ref.title.slice(0, 180), authors: ref.authors?.slice(0, 120), evidence: ref.evidence.slice(0, 650),
+  }));
+}
 export function referenceContext(refs: ResearchReference[]) {
-  // Limit the full prompt, not just each source individually.
-  return refs.map(r => `[${r.id}] ${r.title} (${r.kind ?? "retrieved record"}${r.year ? ", "+r.year : ""})${r.authors ? "\nAuthors: "+r.authors : ""}\n${r.evidence.slice(0, 1100)}`).join("\n\n");
+  const selected = selectResearchPromptEvidence(refs);
+  return selected.length
+    ? selected.map(r => `[${r.id}] ${r.title} (${r.kind ?? "retrieved record"}${r.year ? ", "+r.year : ""})\n${r.evidence}`).join("\n\n")
+    : "No source text available. Do not use citation markers or assert specific unsupported historical/current facts.";
 }

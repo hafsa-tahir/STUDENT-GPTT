@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { normalizeResearchReferences, normalizeBackgroundReferences, retrieveResearchReferences, validateEvidenceMarkers } from "../researchReferences";
+import { normalizeResearchReferences, normalizeBackgroundReferences, retrieveResearchReferences, validateEvidenceMarkers, selectResearchPromptEvidence, referenceContext } from "../researchReferences";
 import { parseFoundation, parseAnalysis, evidenceCaveat, sectionEvidenceStatus } from "../researchReport";
 import { createResearchMarkdown } from "../researchService";
 const evidence = "Network protocols use addressing, routing, and forwarding to transmit data. This article compares protocol performance under laboratory conditions.";
@@ -46,6 +46,15 @@ describe("evidence-based research reports",()=>{
     expect(results.some(r=>r.title==="Baking sourdough")).toBe(false);
     expect(new Set(results.map(r=>r.url)).size).toBe(results.length);
     expect(results.map(r=>r.id)).toEqual(results.map((_,i)=>`R${i+1}`));
+  });
+  it("bounds the generation evidence pack and omits metadata-only records",()=>{
+    const mixed = [...refs, ...Array.from({length:10},(_,i)=>({...refs[0],id:`R${i+3}`, evidence:evidence.repeat(20)}))];
+    const selected = selectResearchPromptEvidence(mixed);
+    expect(selected).toHaveLength(6);
+    expect(selected.every(r=>r.evidence.length<=650 && r.kind!=="metadata")).toBe(true);
+    expect(referenceContext(mixed).length).toBeLessThan(6000);
+    expect(referenceContext(mixed)).not.toContain("[R2]");
+    expect(referenceContext([refs[1]])).toContain("No source text available");
   });
   it("rejects unrelated or unsafe background URLs",()=>{
     expect(normalizeBackgroundReferences({query:{pages:[{title:"Network",extract:evidence,fullurl:"https://not-wikipedia.test/wiki/Network"}]}})).toEqual([]);

@@ -7,7 +7,7 @@ import { storageGetSignedUrl, storagePut } from "./storage";
 import { searchResearchVideos } from "./youtubeService";
 import { safeFetch, SafeFetchError } from "./security/ssrf";
 import { logSecurityEvent } from "./security/errors";
-import { retrieveResearchReferences, referenceContext, hasTextEvidence, type ResearchReference } from "./researchReferences";
+import { retrieveResearchReferences, referenceContext, selectResearchPromptEvidence, hasTextEvidence, type ResearchReference } from "./researchReferences";
 import { wrapUntrusted } from "./security/promptSafety";
 import { ANALYSIS_SPEC, FOUNDATION_SPEC, RESEARCH_REPORT_SYSTEM, evidenceCaveat, parseAnalysis, parseFoundation, sectionEvidenceStatus } from "./researchReport";
 
@@ -167,17 +167,23 @@ export async function synthesizeResearchBrief(userId: number, briefId: number) {
       if (!/^https:\/\//i.test(view.url)) continue;
       references.push({ id: `R${references.length + 1}`, title: view.title.slice(0, 280), url: view.url, evidence: view.snippet.slice(0, 900), kind: "search_snippet", publisher: view.source });
     }
-    const userNotes = loaded.sources.slice(0, 8).map(source => `Student note (unverified): ${source.title}\n${(source.note ?? "").slice(0, 1000)}`).join("\n\n");
-    const sourceNotes = wrapUntrusted(userNotes + "\n\nRetrieved text and bibliographic records:\n" + referenceContext(references), "RESEARCH_SOURCES");
+    const promptReferences = selectResearchPromptEvidence(references);
+    const userNotes = loaded.sources.slice(0, 3).map(source => `Student note (unverified): ${source.title.slice(0, 160)}\n${(source.note ?? "").slice(0, 400)}`).join("\n\n");
+    const sourceNotes = wrapUntrusted(userNotes + "\n\nRetrieved text only (cite only these IDs):\n" + referenceContext(promptReferences), "RESEARCH_SOURCES");
     const input = `Topic: ${wrapUntrusted(title,"TOPIC")}\nQuestion: ${wrapUntrusted(loaded.brief.researchQuestion,"QUESTION")}\n${sourceNotes}`;
     // Separate bounded passes to avoid truncated JSON and make validation meaningful.
     // Parallel requests have independent structured-output validation and keep within a single generation window.
-    const [foundationResult, analysisResult] = await Promise.all([
-      invokeLLM({ messages: [{ role:"system", content: RESEARCH_REPORT_SYSTEM }, { role:"user", content: input + "\n\n" + FOUNDATION_SPEC }], temperature: 0.15, responseFormat: { type:"json_object" }, maxTokens: 2800, validationKey:"deep-research-foundation-v1", acceptJson: value => parseFoundation(value, references) !== null }),
-      invokeLLM({ messages: [{ role:"system", content: RESEARCH_REPORT_SYSTEM }, { role:"user", content: input + "\n\n" + ANALYSIS_SPEC }], temperature: 0.15, responseFormat: { type:"json_object" }, maxTokens: 3300, validationKey:"deep-research-analysis-v1", acceptJson: value => parseAnalysis(value, references) !== null }),
+    const [foundationRun, analysisRun] = await Promise.allSettled([
+      invokeLLM({ messages: [{ role:"system", content: RESEARCH_REPORT_SYSTEM }, { role:"user", content: input + "\n\n" + FOUNDATION_SPEC }], temperature: 0.1, responseFormat: { type:"json_object" }, maxTokens: 2800, validationKey:"deep-research-foundation-v2", acceptJson: value => parseFoundation(value, promptReferences) !== null }),
+      invokeLLM({ messages: [{ role:"system", content: RESEARCH_REPORT_SYSTEM }, { role:"user", content: input + "\n\n" + ANALYSIS_SPEC }], temperature: 0.1, responseFormat: { type:"json_object" }, maxTokens: 3000, validationKey:"deep-research-analysis-v2", acceptJson: value => parseAnalysis(value, promptReferences) !== null }),
     ]);
-    const foundation = parseFoundation(safeParseJSON(content(foundationResult.choices[0]?.message.content), {}), references);
-    const analysis = parseAnalysis(safeParseJSON(content(analysisResult.choices[0]?.message.content), {}), references);
+    if (foundationRun.status !== "fulfilled" || analysisRun.status !== "fulfilled") {
+      logSecurityEvent("internal_error", { where: "research.synthesize", foundation: foundationRun.status, analysis: analysisRun.status, sourceTextCount: promptReferences.length });
+      throw new Error("The AI could not complete every research section. Please try again shortly.");
+    }
+    const foundationResult = foundationRun.value, analysisResult = analysisRun.value;
+    const foundation = parseFoundation(safeParseJSON(content(foundationResult.choices[0]?.message.content), {}), promptReferences);
+    const analysis = parseAnalysis(safeParseJSON(content(analysisResult.choices[0]?.message.content), {}), promptReferences);
     if (!foundation || !analysis) throw new Error("The AI returned an incomplete or unsupported report. Please try again.");
     const textCount = references.filter(hasTextEvidence).length;
     const evidenceCoverage = {

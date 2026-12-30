@@ -51,7 +51,7 @@ export const FOUNDATION_SPEC = `Return JSON with:
  "keyFeatures": [{"name":"specific feature or property","explanation":"2-3 sentences explaining how and why it matters"}],
  "workedExample": "A step-by-step concrete example, case, or comparison that helps the student understand the topic. Label illustrative examples."
 }
-Include 3-6 distinct keyFeatures. Make every section useful to someone studying the topic for the first time.`;
+Include exactly 3 distinct keyFeatures. Aim for 45–75 words each in overview, howItWorks, pastSummary, presentAndContributors, futureOutlook and workedExample; 25–45 words in definition and each feature. Keep all keys, no extra keys or nested structures. Use only supported [R#] markers; omit them when no source text supports the statement. Keep the complete JSON under 1,500 words. Make every section useful to a first-time learner.`;
 
 export const ANALYSIS_SPEC = `Return JSON with:
 {
@@ -67,7 +67,7 @@ export const ANALYSIS_SPEC = `Return JSON with:
  "conclusion":"Integrate the main takeaways in a clear standalone conclusion, including what is known vs still uncertain.",
  "limitations":["specific gaps in the current evidence, scope or assumptions"]
 }
-Provide 3-6 keyConcepts, at least 2 distinct perspectives, and 2-5 non-overlapping items in each list. If actual competing views or public attitudes are not in retrieved evidence, identify them as analytical lenses, not claims about what people believe.`;
+Provide exactly 3 keyConcepts, 2 distinct perspectives, 2 objectives and exactly 2 non-overlapping items in each list (1-2 for limitations). Use concise complete sentences (15–35 words per item, 35–65 words per concept/perspective and conclusion). Keep every required key and return a complete JSON object; no extra keys. Cite only provided evidence IDs. If actual competing views or public attitudes are not in retrieved evidence, identify them as analytical lenses, not claims about what people believe.`;
 
 export function sectionEvidenceStatus(text: string, refs: ResearchReference[]) {
   const cited = new Set([...text.matchAll(/\[(R\d+)\]/g)].map(match => match[1]));
