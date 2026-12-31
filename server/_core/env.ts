@@ -16,6 +16,10 @@ export const ENV = {
     .split(",")
     .map(model => model.trim())
     .filter(Boolean),
+  // Server-only Workers AI credentials. Leave either field empty to keep it disabled.
+  cloudflareAccountId: (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim(),
+  cloudflareApiToken: (process.env.CLOUDFLARE_API_TOKEN ?? "").trim(),
+  cloudflareAiEnabled: process.env.CLOUDFLARE_AI_ENABLED !== "false",
   groqApiKeys: (process.env.GROQ_API_KEYS ?? process.env.GROQ_API_KEY ?? "")
     .split(",")
     .map(k => k.trim())
@@ -29,4 +33,3 @@ export const ENV = {
   customModelApiUrl: process.env.CUSTOM_MODEL_API_URL ?? "https://hafsatahir69-studentgpt-server.hf.space",
   customModelApiKey: process.env.CUSTOM_MODEL_API_KEY ?? "studentgpt-custom-lora",
 };
-
