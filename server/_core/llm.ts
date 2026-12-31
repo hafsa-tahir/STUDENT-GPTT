@@ -483,7 +483,17 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 4: OpenRouter :free Pool (Final Backup)
+  // Layer 4: Workers AI Free. One current, budget-friendly model; no paid-only models.
+  if (ENV.cloudflareAiEnabled && /^[a-f0-9]{32}$/i.test(ENV.cloudflareAccountId) && ENV.cloudflareApiToken) {
+    candidates.push({
+      name: "Cloudflare (Gemma 4 26B)",
+      url: `https://api.cloudflare.com/client/v4/accounts/${ENV.cloudflareAccountId}/ai/v1/chat/completions`,
+      key: ENV.cloudflareApiToken,
+      model: "@cf/google/gemma-4-26b-a4b-it",
+    });
+  }
+
+  // Layer 5: OpenRouter :free Pool (Final Backup)
   if (ENV.openrouterApiKey) {
     const openrouterModels = requestedModel && !requestedModel.includes("gemini") && !requestedModel.includes("qwen") && !requestedModel.includes("gpt-oss")
       ? [requestedModel]
@@ -521,7 +531,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
 const assertApiKey = () => {
   const candidates = getProviderCandidates();
   if (candidates.length === 0) {
-    throw new Error("No LLM API keys configured. Please add OPENROUTER_API_KEY, GROQ_API_KEYS, or GEMINI_API_KEYS to .env.");
+    throw new Error("No LLM API keys configured. Please add OPENROUTER_API_KEY, GROQ_API_KEYS, GEMINI_API_KEYS, or CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to .env.");
   }
 };
 
@@ -797,7 +807,12 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   // dropped, so a request is not left without an attempt when everything else fails.
   const available: ProviderCandidate[] = [];
   const cooling: ProviderCandidate[] = [];
-  for (const c of allCandidates) ((await isProviderCoolingDown(providerKeyFor(c))) ? cooling : available).push(c);
+  for (const c of allCandidates) {
+    const coolingDown = await isProviderCoolingDown(providerKeyFor(c));
+    // Cloudflare shares one free account quota: don't retry while a known limit is active.
+    if (coolingDown && c.name.startsWith("Cloudflare")) continue;
+    (coolingDown ? cooling : available).push(c);
+  }
   const candidates = [...available, ...cooling];
   const deadline = Date.now() + 100_000;
 
@@ -898,6 +913,8 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
               .trim();
           }
           if (isStructuredJson) {
+            // A truncated Cloudflare response is not a complete study artifact.
+            if (candidate.name.startsWith("Cloudflare") && data.choices[0].finish_reason === "length") continue;
             const rawStr = typeof data.choices[0].message.content === "string" ? data.choices[0].message.content : "";
             const parsedCheck = safeParseJSON<Record<string, unknown>>(rawStr, {});
             if (!validStructuredOutput(parsedCheck, params.acceptJson)) {
@@ -945,11 +962,17 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
   for (const candidate of candidates) {
     if (Date.now() >= deadline) break;
     if (candidate.url.includes(".hf.space")) continue; // Gradio is not an OpenAI SSE endpoint.
-    payload.model = candidate.model;
+    if (candidate.name.startsWith("Cloudflare") && await isProviderCoolingDown(providerKeyFor(candidate))) continue;
+    // Give Cloudflare an explicit completion budget so the daily reservation is meaningful.
+    const requestPayload: Record<string, unknown> = {
+      ...payload,
+      model: candidate.model,
+      ...(candidate.name.startsWith("Cloudflare") && !payload.max_tokens ? { max_tokens: 800 } : {}),
+    };
     try {
       const streamReservation = await reserveProviderRequest(
         providerKeyFor(candidate),
-        estimateRequestTokens(payload.messages, typeof payload.max_tokens === "number" ? payload.max_tokens : 800)
+        estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800)
       );
       if (!streamReservation.allowed) {
         continue;
@@ -962,7 +985,7 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
             "content-type": "application/json",
             authorization: `Bearer ${candidate.key}`,
           },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(requestPayload),
           signal: AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now()))),
         },
         false
@@ -1219,5 +1242,3 @@ function parseJsonLoose<T>(raw: string, fallback?: Partial<T>): T {
     throw new Error(`Invalid JSON output from AI provider.`);
   }
 }
-
-
