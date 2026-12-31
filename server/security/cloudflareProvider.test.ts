@@ -41,6 +41,82 @@ describe("Cloudflare Workers AI provider", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
+  function enableOtherProviders() {
+    vi.stubEnv("CUSTOM_MODEL_API_URL", "https://studentgpt-test.hf.space");
+    vi.stubEnv("HF_SPACE_API_SECRET", "mock-shared-secret");
+    vi.stubEnv("GROQ_API_KEYS", "groq-test");
+    vi.stubEnv("GEMINI_API_KEYS", "AIzaSy-mock-test-key");
+    vi.stubEnv("OPENROUTER_API_KEY", "openrouter-test");
+  }
+
+  it.each([false, true])("tries Cloudflare before all other configured providers (structured=%s)", async structured => {
+    enableOtherProviders();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      structured ? ok('{"topic":"Networking"}') : ok());
+    const { invokeLLM } = await import("../_core/llm");
+    await invokeLLM({ ...params, ...(structured ? { responseFormat: { type: "json_object" } as const } : {}) });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe(endpoint);
+  });
+
+  it.each([false, true])("tries Hugging Face next when Cloudflare fails (structured=%s)", async structured => {
+    enableOtherProviders();
+    const answer = structured ? '{"topic":"Networking"}' : "HF answer";
+    const calls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      calls.push(String(url));
+      if (String(url) === endpoint) return new Response("Limited", { status: 429 });
+      if (String(url) === "https://studentgpt-test.hf.space/gradio_api/call/predict") {
+        expect(JSON.parse(String(init?.body)).data[3]).toBe("mock-shared-secret");
+        return new Response(JSON.stringify({ event_id: "mock-event" }));
+      }
+      if (String(url).endsWith("/mock-event")) {
+        return new Response("event: complete\ndata: " + JSON.stringify([answer]) + "\n\n");
+      }
+      return new Response("Unexpected provider", { status: 400 });
+    });
+    const { invokeLLM } = await import("../_core/llm");
+    const result = await invokeLLM({ ...params, ...(structured ? { responseFormat: { type: "json_object" } as const } : {}) });
+    expect(result.model).toBe("StudentGPT-7B-ZeroGPU");
+    expect(result.choices[0].message.content).toBe(answer);
+    expect(calls).toEqual([endpoint, "https://studentgpt-test.hf.space/gradio_api/call/predict",
+      "https://studentgpt-test.hf.space/gradio_api/call/predict/mock-event"]);
+  });
+
+  it("keeps Groq, Gemini and OpenRouter in order if the first two providers fail", async () => {
+    enableOtherProviders();
+    const hosts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const host = new URL(String(url)).hostname;
+      if (hosts.at(-1) !== host) hosts.push(host);
+      return host === "openrouter.ai" ? ok() : new Response("Unavailable", { status: 400 });
+    });
+    const { invokeLLM } = await import("../_core/llm");
+    await invokeLLM(params);
+    expect(hosts).toEqual(["api.cloudflare.com", "studentgpt-test.hf.space", "api.groq.com",
+      "generativelanguage.googleapis.com", "openrouter.ai"]);
+  });
+
+  it("rejects invalid structured Hugging Face output and falls through to Groq", async () => {
+    enableOtherProviders();
+    const calls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      calls.push(String(url));
+      if (String(url) === endpoint) return ok('{"wrong":"value"}');
+      if (String(url).endsWith("/predict")) return new Response(JSON.stringify({ event_id: "mock-event" }));
+      if (String(url).endsWith("/mock-event")) return new Response('event: complete\ndata: ["not JSON"]\n\n');
+      if (String(url).includes("api.groq.com")) return ok('{"topic":"Networking"}');
+      return new Response("Unexpected provider", { status: 400 });
+    });
+    const { invokeLLM } = await import("../_core/llm");
+    const result = await invokeLLM({ ...params, responseFormat: { type: "json_object" },
+      acceptJson: value => (value as { topic?: string })?.topic === "Networking" });
+    expect(result.choices[0].message.content).toBe('{"topic":"Networking"}');
+    expect(calls).toEqual([endpoint, "https://studentgpt-test.hf.space/gradio_api/call/predict",
+      "https://studentgpt-test.hf.space/gradio_api/call/predict/mock-event",
+      "https://api.groq.com/openai/v1/chat/completions"]);
+  });
+
   it("accepts validated JSON only", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(ok('{"topic":"Networking"}'));
     const { invokeLLM } = await import("../_core/llm");
