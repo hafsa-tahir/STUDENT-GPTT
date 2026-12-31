@@ -415,9 +415,19 @@ function resolveCustomModelUrl(): string {
 function getProviderCandidates(requestedModel?: string, isStructuredJson = false): ProviderCandidate[] {
   const candidates: ProviderCandidate[] = [];
 
-  // Layer 1 (for tutoring/chat): Custom Fine-Tuned StudentGPT LoRA Model on Hugging Face ZeroGPU (~15-30 req/day).
-  // For heavy structured JSON extraction (Notes, Revision Guides, Research, Quizzes), larger models (120B/27B/Gemini)
-  // go first to avoid 7B math/JSON hallucinations, and the custom 7B model stays in the fallback chain below.
+  // Layer 1: Workers AI Free. One current, budget-friendly model; no paid-only models.
+  if (ENV.cloudflareAiEnabled && /^[a-f0-9]{32}$/i.test(ENV.cloudflareAccountId) && ENV.cloudflareApiToken) {
+    candidates.push({
+      name: "Cloudflare (Gemma 4 26B)",
+      url: `https://api.cloudflare.com/client/v4/accounts/${ENV.cloudflareAccountId}/ai/v1/chat/completions`,
+      key: ENV.cloudflareApiToken,
+      model: "@cf/google/gemma-4-26b-a4b-it",
+    });
+  }
+
+  // Layer 2: Custom fine-tuned StudentGPT LoRA on Hugging Face.
+  // Try it for both chat and structured artifacts; the existing JSON validation,
+  // shared quota and timeout checks still decide whether to fall through.
   const customUrl = resolveCustomModelUrl();
   const customCandidate: ProviderCandidate | null = customUrl
     ? {
@@ -427,11 +437,11 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
         model: "StudentGPT-7B-Academic-Tutor",
       }
     : null;
-  if (customCandidate && !isStructuredJson) {
+  if (customCandidate) {
     candidates.push(customCandidate);
   }
 
-  // Layer 2: Groq Multi-Pool (for structured JSON prefer 120B -> 27B -> 20B for highest math/extraction accuracy)
+  // Layer 3: Groq Multi-Pool (for structured JSON prefer 120B -> 27B -> 20B for highest math/extraction accuracy)
   if (ENV.groqApiKeys.length > 0) {
     const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama"))
       ? [requestedModel]
@@ -460,7 +470,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 3: Gemini Flash-Lite Pool FIRST (500 req/day quota on Flash-Lite vs 20/day on regular Flash)
+  // Layer 4: Gemini Flash-Lite Pool FIRST (500 req/day quota on Flash-Lite vs 20/day on regular Flash)
   if (ENV.geminiApiKeys.length > 0) {
     const geminiModels = requestedModel && (requestedModel.includes("gemini") || requestedModel.includes("gemma"))
       ? [requestedModel]
@@ -483,16 +493,6 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 4: Workers AI Free. One current, budget-friendly model; no paid-only models.
-  if (ENV.cloudflareAiEnabled && /^[a-f0-9]{32}$/i.test(ENV.cloudflareAccountId) && ENV.cloudflareApiToken) {
-    candidates.push({
-      name: "Cloudflare (Gemma 4 26B)",
-      url: `https://api.cloudflare.com/client/v4/accounts/${ENV.cloudflareAccountId}/ai/v1/chat/completions`,
-      key: ENV.cloudflareApiToken,
-      model: "@cf/google/gemma-4-26b-a4b-it",
-    });
-  }
-
   // Layer 5: OpenRouter :free Pool (Final Backup)
   if (ENV.openrouterApiKey) {
     const openrouterModels = requestedModel && !requestedModel.includes("gemini") && !requestedModel.includes("qwen") && !requestedModel.includes("gpt-oss")
@@ -511,7 +511,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // 4. Default Forge URL fallback if configured
+  // Layer 6: Default Forge URL fallback if no candidate is configured
   if (candidates.length === 0 && ENV.forgeApiKey) {
     candidates.push({
       name: "Manus Forge",
@@ -519,10 +519,6 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
       key: ENV.forgeApiKey,
       model: requestedModel || "gpt-4o",
     });
-  }
-
-  if (customCandidate && isStructuredJson) {
-    candidates.push(customCandidate);
   }
 
   return candidates;
@@ -694,7 +690,7 @@ async function callGradioZeroGpuSpace(
     if (!streamResp.ok) return null;
     const sseText = await streamResp.text();
     if (sseText.includes("event: error") || sseText.toLowerCase().includes("exceeded your gpu quota")) {
-      console.warn("[Custom ZeroGPU Model] Daily GPU quota reached — switching directly to Layer 2 (Groq/Gemini) for 30 mins.");
+      console.warn("[Custom ZeroGPU Model] Daily GPU quota reached — switching to the remaining providers for 30 mins.");
       zeroGpuQuotaExhaustedUntil = Date.now() + 30 * 60 * 1000;
       await markProviderLimited("hf-zerogpu", 30 * 60);
       return null;
