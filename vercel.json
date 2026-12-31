@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "buildCommand": "npm run build",
+  "buildCommand": "node --import tsx scripts/qa-free-providers.ts --vercel-preview && npm run build",
   "outputDirectory": "dist/public",
   "crons": [
     { "path": "/api/maintenance/cleanup", "schedule": "17 3 * * *" }

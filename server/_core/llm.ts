@@ -6,7 +6,7 @@ import { currentUserId } from "../security/requestContext";
 import { chargeUsage } from "../security/rateLimit";
 import { AI_JSON_LIMITS, sanitizeAiJson } from "../security/aiJson";
 import { withInjectionGuard } from "../security/promptSafety";
-import { estimateRequestTokens, isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, providerKeyFor, reserveProviderRequest, settleProviderUsage, trackProviderUsage, type Reservation } from "../security/providerQuota";
+import { estimateRequestTokens, isProviderCoolingDown, markProviderLimited, parseRetryAfterSeconds, providerKeyFor, reserveProviderRequest, settleProviderUsage, trackProviderUsage, type Reservation, type CloudflareReservation, reserveCloudflareRequest, settleCloudflareUsage, CLOUDFLARE_GEMMA_MODEL, CLOUDFLARE_GRANITE_MODEL } from "../security/providerQuota";
 
 export type Role = "system" | "user" | "assistant" | "tool" | "function";
 
@@ -81,6 +81,8 @@ export type InvokeParams = {
   // Validate machine-readable output before accepting or caching this provider's answer.
   acceptJson?: (value: unknown) => boolean;
   validationKey?: string;
+  // Server-only opt-in from the tutor for short, simple, non-document questions.
+  preferEfficient?: boolean;
 };
 
 export type ToolCall = {
@@ -412,16 +414,25 @@ function resolveCustomModelUrl(): string {
   return "";
 }
 
-function getProviderCandidates(requestedModel?: string, isStructuredJson = false): ProviderCandidate[] {
+function getProviderCandidates(requestedModel?: string, isStructuredJson = false, preferEfficient = false): ProviderCandidate[] {
   const candidates: ProviderCandidate[] = [];
 
-  // Layer 1: Workers AI Free. One current, budget-friendly model; no paid-only models.
+  // Layer 1: Workers AI Free. Granite is opt-in for simple tutor prompts only.
+  // Both models share the same account-level neuron budget and cooldown.
   if (ENV.cloudflareAiEnabled && /^[a-f0-9]{32}$/i.test(ENV.cloudflareAccountId) && ENV.cloudflareApiToken) {
+    if (ENV.cloudflareGraniteEnabled && preferEfficient && !isStructuredJson && !requestedModel) {
+      candidates.push({
+        name: "Cloudflare (Granite 4.0 H Micro)",
+        url: `https://api.cloudflare.com/client/v4/accounts/${ENV.cloudflareAccountId}/ai/v1/chat/completions`,
+        key: ENV.cloudflareApiToken,
+        model: CLOUDFLARE_GRANITE_MODEL,
+      });
+    }
     candidates.push({
       name: "Cloudflare (Gemma 4 26B)",
       url: `https://api.cloudflare.com/client/v4/accounts/${ENV.cloudflareAccountId}/ai/v1/chat/completions`,
       key: ENV.cloudflareApiToken,
-      model: "@cf/google/gemma-4-26b-a4b-it",
+      model: CLOUDFLARE_GEMMA_MODEL,
     });
   }
 
@@ -441,7 +452,17 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     candidates.push(customCandidate);
   }
 
-  // Layer 3: Groq Multi-Pool (for structured JSON prefer 120B -> 27B -> 20B for highest math/extraction accuracy)
+  // Layer 3: Z.AI free model ONLY. Never route a caller-selected or paid model to this endpoint.
+  if (ENV.zaiAiEnabled && ENV.zaiApiKey) {
+    candidates.push({
+      name: "ZAI (GLM-4.7-Flash)",
+      url: "https://api.z.ai/api/paas/v4/chat/completions",
+      key: ENV.zaiApiKey,
+      model: "glm-4.7-flash",
+    });
+  }
+
+  // Layer 4: Groq Multi-Pool (for structured JSON prefer 120B -> 27B -> 20B for highest math/extraction accuracy)
   if (ENV.groqApiKeys.length > 0) {
     const groqModels = requestedModel && (requestedModel.includes("qwen") || requestedModel.includes("gpt-oss") || requestedModel.includes("llama"))
       ? [requestedModel]
@@ -470,7 +491,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 4: Gemini Flash-Lite Pool FIRST (500 req/day quota on Flash-Lite vs 20/day on regular Flash)
+  // Layer 5: Gemini; account/project-specific quotas may vary.
   if (ENV.geminiApiKeys.length > 0) {
     const geminiModels = requestedModel && (requestedModel.includes("gemini") || requestedModel.includes("gemma"))
       ? [requestedModel]
@@ -493,7 +514,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 5: OpenRouter :free Pool (Final Backup)
+  // Layer 6: OpenRouter :free Pool (Final Backup)
   if (ENV.openrouterApiKey) {
     const openrouterModels = requestedModel && !requestedModel.includes("gemini") && !requestedModel.includes("qwen") && !requestedModel.includes("gpt-oss")
       ? [requestedModel]
@@ -511,7 +532,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
     }
   }
 
-  // Layer 6: Default Forge URL fallback if no candidate is configured
+  // Layer 7: Default Forge URL fallback if no candidate is configured
   if (candidates.length === 0 && ENV.forgeApiKey) {
     candidates.push({
       name: "Manus Forge",
@@ -527,7 +548,7 @@ function getProviderCandidates(requestedModel?: string, isStructuredJson = false
 const assertApiKey = () => {
   const candidates = getProviderCandidates();
   if (candidates.length === 0) {
-    throw new Error("No LLM API keys configured. Please add OPENROUTER_API_KEY, GROQ_API_KEYS, GEMINI_API_KEYS, or CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to .env.");
+    throw new Error("No LLM API keys configured. Please add OPENROUTER_API_KEY, GROQ_API_KEYS, GEMINI_API_KEYS, ZAI_API_KEY, or CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to .env.");
   }
 };
 
@@ -588,10 +609,19 @@ async function recordLLMUsage(candidate: ProviderCandidate, data: InvokeResult, 
     const prompt = usage?.prompt_tokens ?? 0;
     const completion = usage?.completion_tokens ?? 0;
     const total = usage?.total_tokens ?? prompt + completion;
+    const cloudflare = candidate.name.startsWith("Cloudflare");
+    const validCloudflareUsage = Number.isSafeInteger(usage?.prompt_tokens) && Number.isSafeInteger(usage?.completion_tokens) && prompt > 0 && completion >= 0;
     const userId = currentUserId();
     await Promise.race([
       Promise.all([
-        reservation?.reserved
+        cloudflare
+          ? Promise.all([
+              validCloudflareUsage && reservation && "cloudflareReservedMicro" in reservation
+                ? settleCloudflareUsage(candidate.model, reservation as CloudflareReservation, prompt, completion)
+                : Promise.resolve(),
+              trackProviderUsage({ providerKey: `cloudflare:${candidate.model}`, promptTokens: prompt, completionTokens: completion }),
+            ])
+          : reservation?.reserved
           ? (total > 0 ? settleProviderUsage({ providerKey: providerKeyFor(candidate), reservedTokens: reservation.reservedTokens, promptTokens: prompt, completionTokens: completion }) : Promise.resolve())
           : trackProviderUsage({ providerKey: providerKeyFor(candidate), promptTokens: prompt, completionTokens: completion }),
         userId && total > 0 ? chargeUsage({ policy: "aiTokens", identity: `u:${userId}`, amount: total }) : Promise.resolve(),
@@ -797,7 +827,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     return cachedHit;
   }
 
-  const allCandidates = getProviderCandidates(model, isStructuredJson);
+  const allCandidates = getProviderCandidates(model, isStructuredJson, Boolean(params.preferEfficient && !tools?.length && !params.acceptJson && estimateRequestTokens(payload.messages, 0) <= 600));
   // Providers that recently answered 429 (shared cooldown stored in the database, so all serverless instances agree)
   // are tried LAST instead of first: normally they are skipped because an earlier provider answers, but they are never
   // dropped, so a request is not left without an attempt when everything else fails.
@@ -806,7 +836,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   for (const c of allCandidates) {
     const coolingDown = await isProviderCoolingDown(providerKeyFor(c));
     // Cloudflare shares one free account quota: don't retry while a known limit is active.
-    if (coolingDown && c.name.startsWith("Cloudflare")) continue;
+    if (coolingDown && (c.name.startsWith("Cloudflare") || c.name.startsWith("ZAI"))) continue;
     (coolingDown ? cooling : available).push(c);
   }
   const candidates = [...available, ...cooling];
@@ -814,6 +844,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
 
   for (const candidate of candidates) {
     if (Date.now() >= deadline) break;
+    if ((candidate.name.startsWith("Cloudflare") || candidate.name.startsWith("ZAI")) && await isProviderCoolingDown(providerKeyFor(candidate))) continue;
     const requestPayload: Record<string, unknown> = {
       ...payload,
       model: candidate.model,
@@ -834,6 +865,19 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
         requestPayload.reasoning_effort = "low";
       }
     }
+    if (candidate.model === CLOUDFLARE_GRANITE_MODEL) {
+      // Only concise definitions/simplifications arrive here. A truncated answer falls back to Gemma.
+      requestPayload.max_tokens = Math.min(typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 400, 400);
+      delete requestPayload.response_format;
+    }
+    if (candidate.name.startsWith("ZAI")) {
+      // GLM supports OpenAI-style JSON object mode, not OpenAI JSON schema enforcement.
+      // Existing acceptJson validators remain the final acceptance gate.
+      if (isStructuredJson) requestPayload.response_format = { type: "json_object" };
+      requestPayload.thinking = { type: "disabled" };
+      const requestedMax = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 1200;
+      requestPayload.max_tokens = isStructuredJson ? Math.max(requestedMax, 2400) : requestedMax;
+    }
     if (candidate.model.includes("StudentGPT")) {
       const requestedMax = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : (isStructuredJson ? 1400 : 800);
       requestPayload.max_tokens = Math.min(requestedMax, 1400);
@@ -844,8 +888,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
       if (hf && !process.env.HF_SPACE_API_SECRET?.trim()) continue;
       const quotaKey = hf ? "hf-zerogpu" : providerKeyFor(candidate);
       const estimate = estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800);
-      const reservation = await reserveProviderRequest(quotaKey, estimate);
-      if (!reservation.allowed) continue;
+      const reservation = candidate.name.startsWith("Cloudflare")
+        ? await reserveCloudflareRequest(candidate.model, estimateRequestTokens(requestPayload.messages, 0),
+            typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800)
+        : await reserveProviderRequest(quotaKey, estimate);
+      if (!reservation.allowed || (candidate.name.startsWith("ZAI") && (ENV.isProduction || process.env.VERCEL) && !reservation.reserved)) continue;
 
       if (hf) {
         const gradioData = await withCustomGpuLock(() =>
@@ -908,9 +955,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
               .replace(/<thought>[\s\S]*?<\/thought>/gi, "")
               .trim();
           }
+          // A truncated reply from either new provider must not masquerade as a complete answer.
+          if (data.choices[0].finish_reason === "length" &&
+              (candidate.model === CLOUDFLARE_GRANITE_MODEL || candidate.name.startsWith("ZAI") ||
+               (isStructuredJson && candidate.name.startsWith("Cloudflare")))) continue;
           if (isStructuredJson) {
-            // A truncated Cloudflare response is not a complete study artifact.
-            if (candidate.name.startsWith("Cloudflare") && data.choices[0].finish_reason === "length") continue;
             const rawStr = typeof data.choices[0].message.content === "string" ? data.choices[0].message.content : "";
             const parsedCheck = safeParseJSON<Record<string, unknown>>(rawStr, {});
             if (!validStructuredOutput(parsedCheck, params.acceptJson)) {
@@ -958,7 +1007,7 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
   for (const candidate of candidates) {
     if (Date.now() >= deadline) break;
     if (candidate.url.includes(".hf.space")) continue; // Gradio is not an OpenAI SSE endpoint.
-    if (candidate.name.startsWith("Cloudflare") && await isProviderCoolingDown(providerKeyFor(candidate))) continue;
+    if ((candidate.name.startsWith("Cloudflare") || candidate.name.startsWith("ZAI")) && await isProviderCoolingDown(providerKeyFor(candidate))) continue;
     // Give Cloudflare an explicit completion budget so the daily reservation is meaningful.
     const requestPayload: Record<string, unknown> = {
       ...payload,
@@ -966,11 +1015,16 @@ export async function streamLLM(params: InvokeParams): Promise<Response> {
       ...(candidate.name.startsWith("Cloudflare") && !payload.max_tokens ? { max_tokens: 800 } : {}),
     };
     try {
-      const streamReservation = await reserveProviderRequest(
-        providerKeyFor(candidate),
-        estimateRequestTokens(requestPayload.messages, typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800)
-      );
-      if (!streamReservation.allowed) {
+      if (candidate.name.startsWith("ZAI")) {
+        requestPayload.thinking = { type: "disabled" };
+        if (!requestPayload.max_tokens) requestPayload.max_tokens = 800;
+      }
+      const maxCompletion = typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 800;
+      // A streamed response may omit authoritative usage: retain the full reservation rather than undercount.
+      const streamReservation = candidate.name.startsWith("Cloudflare")
+        ? await reserveCloudflareRequest(candidate.model, estimateRequestTokens(requestPayload.messages, 0), maxCompletion)
+        : await reserveProviderRequest(providerKeyFor(candidate), estimateRequestTokens(requestPayload.messages, maxCompletion));
+      if (!streamReservation.allowed || (candidate.name.startsWith("ZAI") && (ENV.isProduction || process.env.VERCEL) && !streamReservation.reserved)) {
         continue;
       }
       const response = await fetchWithBackoff(

@@ -20,6 +20,10 @@ export const ENV = {
   cloudflareAccountId: (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim(),
   cloudflareApiToken: (process.env.CLOUDFLARE_API_TOKEN ?? "").trim(),
   cloudflareAiEnabled: process.env.CLOUDFLARE_AI_ENABLED !== "false",
+  cloudflareGraniteEnabled: process.env.CLOUDFLARE_GRANITE_ENABLED === "true",
+  // Z.AI uses only the explicitly allowlisted free model, never a paid model or a browser-visible key.
+  zaiApiKey: (process.env.ZAI_API_KEY ?? "").trim(),
+  zaiAiEnabled: process.env.ZAI_AI_ENABLED !== "false",
   groqApiKeys: (process.env.GROQ_API_KEYS ?? process.env.GROQ_API_KEY ?? "")
     .split(",")
     .map(k => k.trim())

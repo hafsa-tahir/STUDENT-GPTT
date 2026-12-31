@@ -45,6 +45,7 @@ export function providerKeyFor(candidate: { name: string; model: string }): stri
   const provider = candidate.name.split(/[\s(]/)[0].toLowerCase() || "unknown";
   // All Workers AI requests use the same account-level daily neuron allowance.
   if (provider === "cloudflare") return "cloudflare:account";
+  if (provider === "zai") return "zai:account";
   return `${provider}:${candidate.model}`.slice(0, 96);
 }
 
@@ -133,6 +134,8 @@ export interface ProviderQuotaRow {
   completionTokens: number;
   rateLimited: number;
   cooldownUntil: number;
+  /** Present only for the dedicated Cloudflare budget row; other rows are actual token counts. */
+  neuronsReserved?: number;
 }
 
 export async function getProviderQuotaSummary(days = 1): Promise<ProviderQuotaRow[]> {
@@ -147,7 +150,9 @@ export async function getProviderQuotaSummary(days = 1): Promise<ProviderQuotaRo
   );
   return rows.map(r => ({
     providerKey: String(r.providerKey), dayKey: Number(r.dayKey), requests: Number(r.requests),
-    promptTokens: Number(r.promptTokens), completionTokens: Number(r.completionTokens),
+    promptTokens: r.providerKey === CLOUDFLARE_NEURON_LEDGER ? 0 : Number(r.promptTokens),
+    completionTokens: Number(r.completionTokens),
+    ...(r.providerKey === CLOUDFLARE_NEURON_LEDGER ? { neuronsReserved: Number(r.promptTokens) / 1_000_000 } : {}),
     rateLimited: Number(r.rateLimited), cooldownUntil: Number(r.cooldownUntil),
   }));
 }
@@ -166,7 +171,9 @@ const DEFAULT_CAPS: Record<string, ProviderCap> = {
   // Gemma 4 26B: 9,091 neurons/M input and 27,273/M output tokens.
   // 330k total tokens at the higher rate is about 9,000 neurons; conservative app-side guard.
   // Cloudflare enforces the actual 10,000-neuron/day Free plan limit even if estimates or tracking fail.
-  "cloudflare:account": { tpd: 330_000 },
+  "cloudflare:account": { tpd: 330_000 }, // legacy deployments only
+  // Application safety ceiling, NOT a published Z.AI free allowance. The provider may throttle sooner.
+  "zai:account": { rpd: 1000 },
   "groq:openai/gpt-oss-20b": { rpd: 950, tpd: 190_000 },
   "groq:openai/gpt-oss-120b": { rpd: 950, tpd: 190_000 },
 };
@@ -262,4 +269,95 @@ export function estimateRequestTokens(messages: unknown, maxTokens: number): num
   let chars = 0;
   try { chars = JSON.stringify(messages ?? "").length; } catch { chars = 0; }
   return Math.ceil(chars / 4) + Math.max(0, Math.floor(maxTokens || 0));
+}
+
+// Cloudflare charges input and output at different rates, and all its models share ONE account budget.
+// Store integer micro-neurons in a distinctly labelled row of the existing quota table. This avoids
+// new production DDL or mixing weighted units with the historical actual-token account row.
+export const CLOUDFLARE_GEMMA_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+export const CLOUDFLARE_GRANITE_MODEL = "@cf/ibm-granite/granite-4.0-h-micro";
+export const CLOUDFLARE_NEURON_LEDGER = "cloudflare:neurons-micro";
+const NEURON_RATES: Readonly<Record<string, readonly [number, number]>> = {
+  [CLOUDFLARE_GEMMA_MODEL]: [9091, 27273],
+  [CLOUDFLARE_GRANITE_MODEL]: [1542, 10158],
+};
+const MAX_NEURONS = 9000; // 10,000 official free allocation, less 10% headroom
+const utcDay = () => Number(new Date().toISOString().slice(0, 10).replace(/-/g, ""));
+
+export function cloudflareMicroNeurons(model: string, inputTokens: number, outputTokens: number): number | null {
+  const rate = NEURON_RATES[model];
+  if (!rate || !Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+      !Number.isSafeInteger(outputTokens) || outputTokens < 0) return null;
+  const units = inputTokens * rate[0] + outputTokens * rate[1];
+  return Number.isSafeInteger(units) ? units : null;
+}
+
+export function cloudflareNeuronBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = Number(env.CLOUDFLARE_DAILY_NEURON_BUDGET);
+  let budget = Number.isFinite(configured) && configured > 0 ? Math.min(configured, MAX_NEURONS) : MAX_NEURONS;
+  // Honor an explicitly configured lower legacy account token ceiling conservatively.
+  try {
+    const legacyTpd = Number(JSON.parse(env.AI_PROVIDER_LIMITS || "{}")?.["cloudflare:account"]?.tpd);
+    if (Number.isFinite(legacyTpd) && legacyTpd > 0) budget = Math.min(budget, legacyTpd * 27273 / 1_000_000);
+  } catch { /* malformed JSON is handled by the general quota settings */ }
+  return Math.floor(budget * 1_000_000);
+}
+
+export interface CloudflareReservation extends Reservation {
+  cloudflareDay: number;
+  cloudflareReservedMicro: number;
+}
+
+export async function reserveCloudflareRequest(model: string, promptTokens: number, maxCompletionTokens: number): Promise<CloudflareReservation> {
+  const day = utcDay();
+  const deny = (reason: Reservation["reason"]): CloudflareReservation => ({
+    allowed: false, reserved: false, reservedTokens: 0, cloudflareDay: day, cloudflareReservedMicro: 0, reason,
+  });
+  // A conservative input estimate plus the complete maximum output budget; actual usage settles after a response.
+  const units = cloudflareMicroNeurons(model, Math.ceil(promptTokens * 1.25) + 32, maxCompletionTokens);
+  if (units === null || units <= 0) return deny("unavailable");
+  try {
+    const exec = await executor();
+    if (!exec) {
+      // Unit/local tests can exercise the provider without credentials for a database. Production fails closed.
+      return isProduction() ? deny("unavailable") : { ...deny("unavailable"), allowed: true };
+    }
+    await ready(exec);
+    // Until the next UTC day include legacy account usage at the more expensive Gemma output rate.
+    // Old deployments may have reserved all expected tokens as "promptTokens"; charging at output rate covers them.
+    const legacy = await exec.run(
+      "SELECT `promptTokens`, `completionTokens` FROM `aiProviderQuota` WHERE `providerKey` = ? AND `dayKey` = ?",
+      ["cloudflare:account", day]
+    );
+    const legacyTokens = Number(legacy.rows[0]?.promptTokens ?? 0) + Number(legacy.rows[0]?.completionTokens ?? 0);
+    const budget = Math.max(0, cloudflareNeuronBudget() - Math.ceil(Math.max(0, legacyTokens) * 27273));
+    if (!Number.isSafeInteger(budget) || units > budget) return deny("token_cap");
+    const rpd = capForProvider("cloudflare:account")?.rpd ?? 2_000_000_000;
+    await exec.run("INSERT IGNORE INTO `aiProviderQuota` (`providerKey`, `dayKey`) VALUES (?, ?)", [CLOUDFLARE_NEURON_LEDGER, day]);
+    const result = await exec.run(
+      "UPDATE `aiProviderQuota` SET `requests` = `requests` + 1, `promptTokens` = `promptTokens` + ? WHERE `providerKey` = ? AND `dayKey` = ? AND `requests` < ? AND `promptTokens` + ? <= ?",
+      [units, CLOUDFLARE_NEURON_LEDGER, day, rpd, units, budget]
+    );
+    return result.affectedRows >= 1
+      ? { allowed: true, reserved: true, reservedTokens: 0, cloudflareDay: day, cloudflareReservedMicro: units }
+      : deny("token_cap");
+  } catch {
+    console.warn("[ProviderQuota] Cloudflare neuron reservation unavailable; skipping Workers AI.");
+    return deny("unavailable");
+  }
+}
+
+export async function settleCloudflareUsage(model: string, reservation: CloudflareReservation, promptTokens: number, completionTokens: number): Promise<void> {
+  const units = cloudflareMicroNeurons(model, promptTokens, completionTokens);
+  if (!reservation.reserved || units === null || units <= 0) return;
+  try {
+    const exec = await executor();
+    if (!exec) return;
+    await ready(exec);
+    // Same original UTC day even if the call finished just after midnight; no double counting.
+    await exec.run(
+      "UPDATE `aiProviderQuota` SET `promptTokens` = GREATEST(0, `promptTokens` + ?) WHERE `providerKey` = ? AND `dayKey` = ?",
+      [units - reservation.cloudflareReservedMicro, CLOUDFLARE_NEURON_LEDGER, reservation.cloudflareDay]
+    );
+  } catch { /* failed settlement retains the full reservation */ }
 }
