@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const account = "1234567890abcdef1234567890abcdef";
@@ -16,6 +17,12 @@ function ok(content = "Packets are routed independently.", finish_reason = "stop
 
 beforeEach(() => {
   vi.resetModules();
+  // The checked-in endpoint takes precedence over CUSTOM_MODEL_API_URL. Isolate
+  // that specific file so these mock requests always use our deterministic URL.
+  const realExists = fs.existsSync;
+  vi.spyOn(fs, "existsSync").mockImplementation(file =>
+    String(file).endsWith("model-training/active_endpoint.txt") ||
+    String(file).endsWith("model-training\\active_endpoint.txt") ? false : realExists(file));
   for (const [name, val] of Object.entries({
     GROQ_API_KEYS: "", GROQ_API_KEY: "", GEMINI_API_KEYS: "", GEMINI_API_KEY: "",
     OPENROUTER_API_KEY: "", BUILT_IN_FORGE_API_KEY: "", HF_SPACE_API_SECRET: "",
