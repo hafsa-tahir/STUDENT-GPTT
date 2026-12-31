@@ -43,6 +43,8 @@ async function ready(exec: SqlExecutor): Promise<void> {
 /** "Groq (openai/gpt-oss-20b)" -> "groq:openai/gpt-oss-20b" ; Gemini keys collapse into one provider (quota is per project). */
 export function providerKeyFor(candidate: { name: string; model: string }): string {
   const provider = candidate.name.split(/[\s(]/)[0].toLowerCase() || "unknown";
+  // All Workers AI requests use the same account-level daily neuron allowance.
+  if (provider === "cloudflare") return "cloudflare:account";
   return `${provider}:${candidate.model}`.slice(0, 96);
 }
 
@@ -161,6 +163,10 @@ export interface ProviderCap { rpd?: number; tpd?: number }
 
 /** Free-tier daily limits with ~5 % safety margin. Override / extend with AI_PROVIDER_LIMITS (JSON, see .env.example). */
 const DEFAULT_CAPS: Record<string, ProviderCap> = {
+  // Gemma 4 26B: 9,091 neurons/M input and 27,273/M output tokens.
+  // 330k total tokens at the higher rate is about 9,000 neurons; conservative app-side guard.
+  // Cloudflare enforces the actual 10,000-neuron/day Free plan limit even if estimates or tracking fail.
+  "cloudflare:account": { tpd: 330_000 },
   "groq:openai/gpt-oss-20b": { rpd: 950, tpd: 190_000 },
   "groq:openai/gpt-oss-120b": { rpd: 950, tpd: 190_000 },
 };
