@@ -77,7 +77,7 @@ describe("Cloudflare Workers AI provider", () => {
         expect(JSON.parse(String(init?.body)).data[3]).toBe("mock-shared-secret");
         return new Response(JSON.stringify({ event_id: "mock-event" }));
       }
-      if (String(url).endsWith("/mock-event")) {
+      if (String(url) === "https://studentgpt-test.hf.space/gradio_api/call/predict/mock-event") {
         return new Response("event: complete\ndata: " + JSON.stringify([answer]) + "\n\n");
       }
       return new Response("Unexpected provider", { status: 400 });
@@ -110,9 +110,9 @@ describe("Cloudflare Workers AI provider", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       calls.push(String(url));
       if (String(url) === endpoint) return ok('{"wrong":"value"}');
-      if (String(url).endsWith("/predict")) return new Response(JSON.stringify({ event_id: "mock-event" }));
-      if (String(url).endsWith("/mock-event")) return new Response('event: complete\ndata: ["not JSON"]\n\n');
-      if (String(url).includes("api.groq.com")) return ok('{"topic":"Networking"}');
+      if (String(url) === "https://studentgpt-test.hf.space/gradio_api/call/predict") return new Response(JSON.stringify({ event_id: "mock-event" }));
+      if (String(url) === "https://studentgpt-test.hf.space/gradio_api/call/predict/mock-event") return new Response('event: complete\ndata: ["not JSON"]\n\n');
+      if (String(url) === "https://api.groq.com/openai/v1/chat/completions") return ok('{"topic":"Networking"}');
       return new Response("Unexpected provider", { status: 400 });
     });
     const { invokeLLM } = await import("../_core/llm");
