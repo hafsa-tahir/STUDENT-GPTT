@@ -27,7 +27,7 @@ function removeEmojis(str: string): string {
   }
 }
 
-function studentSystemPrompt(mode: GeneralMode) {
+export function studentSystemPrompt(mode: GeneralMode) {
   const directions: Record<GeneralMode, string> = {
     explain: "Explain clearly with short sections, definitions, and one helpful example.",
     teach: "Teach with a scaffolded explanation, checking assumptions before moving to harder detail.",
@@ -135,6 +135,13 @@ async function retrieveDocumentContext(userId: number, documentId: number, query
   return { document: document[0], chunks: ranked };
 }
 
+export function eligibleForEfficientTutor(mode: string, content: string, priorMessages: number, hasDocument: boolean): boolean {
+  if (hasDocument || priorMessages > 0 || !["explain", "simplify"].includes(mode)) return false;
+  const question = content.trim();
+  if (question.length > 160 || /[\d=+*/]|\b(?:calculate|solve|prove|compare|difference|versus|why|how|derive|research|essay|analyze|analyse|steps|code|formula|and|or)\b/i.test(question)) return false;
+  return /^(?:what (?:is|are)|define|meaning of)\s+[\p{L}][\p{L}\s'-]{1,70}\??$/iu.test(question);
+}
+
 export async function sendChatMessage(userId: number, input: { conversationId: number; content: string; documentId?: number; documentIds?: number[]; learningMode?: LearningMode }) {
   const db = requireDatabase(await getDb());
   const loaded = await getChatConversation(userId, input.conversationId);
@@ -170,7 +177,7 @@ export async function sendChatMessage(userId: number, input: { conversationId: n
         { role: "user", content: wrapUntrusted(pdfEvidenceContext(evidence), "DOCUMENT") + "\nQuestion:\n" + wrapUntrusted(input.content, "QUESTION") }
       ], responseFormat: { type: "json_object" }, temperature: 0, maxTokens: 1200,
       validationKey: "pdf-tutor-extractive-v1", acceptJson: raw => verifiedPdfCitations(raw, evidence) !== null
-    }) : null) : await invokeLLM({ messages: [{ role: "system", content: studentSystemPrompt(effectiveMode as GeneralMode) }, ...(documentInstruction ? [{ role: "system" as const, content: documentInstruction }] : []), ...history], maxTokens: 1200 });
+    }) : null) : await invokeLLM({ messages: [{ role: "system", content: studentSystemPrompt(effectiveMode as GeneralMode) }, ...(documentInstruction ? [{ role: "system" as const, content: documentInstruction }] : []), ...history], maxTokens: 1200, preferEfficient: eligibleForEfficientTutor(effectiveMode, input.content, loaded.messages.length, Boolean(input.documentId || input.documentIds?.length)) });
     let citations: PdfCitation[] = [];
     let assistantContent: string;
     if (strict) {

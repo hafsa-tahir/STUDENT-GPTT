@@ -27,7 +27,7 @@ beforeEach(() => {
     GROQ_API_KEYS: "", GROQ_API_KEY: "", GEMINI_API_KEYS: "", GEMINI_API_KEY: "",
     OPENROUTER_API_KEY: "", BUILT_IN_FORGE_API_KEY: "", HF_SPACE_API_SECRET: "",
     CUSTOM_MODEL_API_URL: "", CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: mockToken,
-    CLOUDFLARE_AI_ENABLED: "true", AI_PROVIDER_LIMITS: "", AI_PROVIDER_TRACKING: "false",
+    CLOUDFLARE_AI_ENABLED: "true", CLOUDFLARE_GRANITE_ENABLED: "false", ZAI_API_KEY: "", AI_PROVIDER_LIMITS: "", AI_PROVIDER_TRACKING: "false",
   })) vi.stubEnv(name, val);
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });

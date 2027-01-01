@@ -9,7 +9,7 @@ import {
   __resetRateLimitForTests, __setRateLimitExecutorForTests, acquireConcurrency, chargeUsage, checkRateLimit, resolveBackend,
 } from "./rateLimit";
 import {
-  __setProviderQuotaExecutorForTests, getProviderQuotaSummary, isProviderCoolingDown, markProviderLimited, trackProviderUsage, reserveProviderRequest, settleProviderUsage,
+  __setProviderQuotaExecutorForTests, getProviderQuotaSummary, isProviderCoolingDown, markProviderLimited, trackProviderUsage, reserveProviderRequest, settleProviderUsage, reserveCloudflareRequest, settleCloudflareUsage, cloudflareMicroNeurons, CLOUDFLARE_GRANITE_MODEL, CLOUDFLARE_GEMMA_MODEL, CLOUDFLARE_NEURON_LEDGER,
 } from "./providerQuota";
 import { runCleanup } from "./maintenance";
 
@@ -319,6 +319,27 @@ describe.skipIf(!enabled)("database-backed rate limiting (real SQL)", () => {
       expect(r).toMatchObject({ allowed: true, reserved: true, reservedTokens: 500 });
       await settleProviderUsage({ providerKey: "test:s", reservedTokens: r.reservedTokens, promptTokens: 120, completionTokens: 30 });
       expect((await getProviderQuotaSummary(1))[0]).toMatchObject({ requests: 1, promptTokens: 120, completionTokens: 30 });
+    });
+
+    it("Cloudflare reserves a single shared neuron budget across mixed models and settles actual use", async () => {
+      __setProviderQuotaExecutorForTests(exec);
+      const old = process.env.CLOUDFLARE_DAILY_NEURON_BUDGET;
+      process.env.CLOUDFLARE_DAILY_NEURON_BUDGET = "100";
+      try {
+        const attempts = await Promise.all(Array.from({length: 100}, (_, i) =>
+          reserveCloudflareRequest(i % 2 ? CLOUDFLARE_GRANITE_MODEL : CLOUDFLARE_GEMMA_MODEL, 250, 150)));
+        const allowed = attempts.filter(r => r.allowed);
+        expect(allowed.length).toBeGreaterThan(0);
+        expect(allowed.length).toBeLessThan(100);
+        const total = allowed.reduce((sum, r) => sum + r.cloudflareReservedMicro, 0);
+        expect(total).toBeLessThanOrEqual(100_000_000);
+        expect((await getProviderQuotaSummary(1)).find(row => row.providerKey === CLOUDFLARE_NEURON_LEDGER)?.neuronsReserved).toBe(total / 1_000_000);
+        const first = attempts.findIndex(r => r.allowed);
+        const model = first % 2 ? CLOUDFLARE_GRANITE_MODEL : CLOUDFLARE_GEMMA_MODEL;
+        await settleCloudflareUsage(model, attempts[first], 250, 100);
+        expect((await getProviderQuotaSummary(1)).find(row => row.providerKey === CLOUDFLARE_NEURON_LEDGER)?.neuronsReserved)
+          .toBe((total - attempts[first].cloudflareReservedMicro + cloudflareMicroNeurons(model, 250, 100)!) / 1_000_000);
+      } finally { if (old === undefined) delete process.env.CLOUDFLARE_DAILY_NEURON_BUDGET; else process.env.CLOUDFLARE_DAILY_NEURON_BUDGET = old; }
     });
 
     it("providers without a cap are not reserved (no row is written; tracking records them after the call)", async () => {
