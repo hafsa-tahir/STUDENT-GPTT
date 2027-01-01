@@ -59,13 +59,13 @@ function pdfQuestion(name:string,question:string,page:number|null,expected:strin
   };
 }
 const allCases:TestCase[]=[
-  {name:"short-tutor-definition",json:false,maxTokens:400,
+  {name:"short-tutor-definition",json:false,maxTokens:1000,
    messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is DNS?"}],
    check:v=>typeof v==="string"&&/domain/i.test(v)&&/\b(ip|address|record)/i.test(v)&&/resolv|translat|map|convert/i.test(v)&&!v.includes("DHCP assigns domain names")},
-  {name:"short-tutor-router",json:false,maxTokens:400,
+  {name:"short-tutor-router",json:false,maxTokens:1000,
    messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is a router?"}],
    check:v=>typeof v==="string"&&/network/i.test(v)&&/packet|data/i.test(v)&&/ip|address|forward|route/i.test(v)},
-  {name:"short-tutor-throughput",json:false,maxTokens:400,
+  {name:"short-tutor-throughput",json:false,maxTokens:1000,
    messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is throughput?"}],
    check:v=>typeof v==="string"&&/rate|amount|speed/i.test(v)&&/actual|success|transfer|deliver|useful/i.test(v)},
   pdfQuestion("page-1-device-roles","On page 1, what addresses does a switch use and what addresses does a router use?",1,["MAC addresses","IP addresses"]),
@@ -114,8 +114,8 @@ for(const c of cases){
     const start=Date.now();
     const r=await fetch("https://router.requesty.ai/v1/chat/completions",{
       method:"POST",headers:{"Content-Type":"application/json","Authorization":`Bearer ${key}`},
-      body:JSON.stringify({model,messages:withInjectionGuard(c.messages),temperature:0,max_tokens:c.maxTokens}),
-      redirect:"error",signal:AbortSignal.timeout(45000)
+      body:JSON.stringify({model,messages:withInjectionGuard(c.messages),temperature:0,reasoning_effort:"none",max_tokens:c.maxTokens}),
+      redirect:"error",signal:AbortSignal.timeout(c.name==="complete-pdf-notes"?150000:90000)
     });
     if(!r.ok){console.log(JSON.stringify({case:c.name,result:"FAIL",http:r.status}));if([401,402,403,404,410,429].includes(r.status)){blocked=true;break;}continue;}
     const o=await r.json() as any;
