@@ -109,6 +109,11 @@ if(offline){console.log("REQUESTY_QA: OFFLINE fixture verified; no requests");pr
 const key=process.env.REQUESTY_API_KEY?.trim();
 if(!key){console.log("REQUESTY_QA: BLOCKED missing REQUESTY_API_KEY in Preview");process.exit(0);}
 let passed=0, zero=0, unknown=0, blocked=false;
+const outcomes: {case:string;result:string;http?:number;reason?:string;latencyMs?:number;finishReason?:string;reportedCost?:string}[]=[];
+function record(outcome:typeof outcomes[number]) {
+  outcomes.push(outcome);
+  console.log(JSON.stringify(outcome));
+}
 for(const c of cases){
   try{
     const start=Date.now();
@@ -117,12 +122,12 @@ for(const c of cases){
       body:JSON.stringify({model,messages:withInjectionGuard(c.messages),temperature:0,reasoning_effort:"none",max_tokens:c.maxTokens}),
       redirect:"error",signal:AbortSignal.timeout(c.name==="complete-pdf-notes"?150000:90000)
     });
-    if(!r.ok){console.log(JSON.stringify({case:c.name,result:"FAIL",http:r.status}));if([401,402,403,404,410,429].includes(r.status)){blocked=true;break;}continue;}
+    if(!r.ok){record({case:c.name,result:"FAIL",http:r.status});if([401,402,403,404,410,429].includes(r.status)){blocked=true;break;}continue;}
     const o=await r.json() as any;
     // Must explicitly report zero (not merely omit a usage cost).
     const costs=[o?.cost,o?.usage?.cost].filter(x=>x!==null&&x!==undefined);
     const isZero=(x:unknown)=>x===0||(typeof x==="string"&&/^0(?:\.0+)?$/.test(x));
-    if(costs.some(x=>!isZero(x))){console.log(JSON.stringify({case:c.name,result:"BLOCKED",reason:"NONZERO_OR_INVALID_COST"}));blocked=true;break;}
+    if(costs.some(x=>!isZero(x))){record({case:c.name,result:"BLOCKED",reason:"NONZERO_OR_INVALID_COST"});blocked=true;break;}
     if(costs.length)zero++;else unknown++;
     const choice=o?.choices?.[0];
     const raw=typeof choice?.message?.content==="string"?choice.message.content.trim():"";
@@ -133,7 +138,10 @@ for(const c of cases){
     const pass=Boolean(exact&&answer&&choice?.finish_reason!=="length"&&c.check(value));
     if(pass)passed++;
     // Only this synthetic test's answers are logged, for manual accuracy review.
-    console.log(JSON.stringify({case:c.name,result:pass?"PASS":"FAIL",returnedModel:o?.model===model?model:"MODEL_ID_MISMATCH_OR_MISSING",finishReason:choice?.finish_reason,latencyMs:Date.now()-start,reportedCost:costs.length?"ZERO":"UNREPORTED",answer:answer.slice(0,12000)}));
-  }catch(e){console.log(JSON.stringify({case:c.name,result:"FAIL",reason:e instanceof Error?e.name:"Unknown"}));}
+    record({case:c.name,result:pass?"PASS":"FAIL",reason:!exact?"MODEL_ID_MISMATCH_OR_MISSING":!answer?"EMPTY_ANSWER":choice?.finish_reason==="length"?"TRUNCATED_BY_MODEL":!pass?"ACCURACY_CHECK_FAILED":undefined,finishReason:choice?.finish_reason,latencyMs:Date.now()-start,reportedCost:costs.length?"ZERO":"UNREPORTED"});
+    // Vercel clips long log lines; split synthetic answers into bounded chunks.
+    const parts=answer.match(/[\s\S]{1,1800}/g)??[];
+    parts.forEach((part,index)=>console.log(JSON.stringify({answerCase:c.name,part:index+1,parts:parts.length,answer:part})));
+  }catch(e){record({case:c.name,result:"FAIL",reason:e instanceof Error?e.name:"Unknown"});}
 }
-console.log(JSON.stringify({requestyQA:passed===cases.length&&zero===cases.length&&!blocked?"ACCURACY_AND_REPORTED_ZERO_PASS_REVIEW_REQUIRED":"NOT_APPROVED",passed,total:cases.length,zero,unreported:unknown,blocked,productionEnabled:false}));
+console.log(JSON.stringify({requestyQA:passed===cases.length&&zero===cases.length&&!blocked?"ACCURACY_AND_REPORTED_ZERO_PASS_REVIEW_REQUIRED":"NOT_APPROVED",passed,total:cases.length,zero,unreported:unknown,blocked,productionEnabled:false,results:cases.map(c=>outcomes.find(o=>o.case===c.name)??{case:c.name,result:"NOT_RUN"})}));
