@@ -109,8 +109,15 @@ if(process.argv.includes("--offline")) {
 const cfAccount=process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
 const cfKey=process.env.CLOUDFLARE_API_TOKEN?.trim();
 const zaiKey=process.env.ZAI_API_KEY?.trim();
+// Only report presence/format, never credential values, prefixes, or lengths.
+const credentialStatus = {
+  CLOUDFLARE_ACCOUNT_ID: !cfAccount ? "MISSING" : /^[a-f0-9]{32}$/i.test(cfAccount) ? "PRESENT_VALID_FORMAT" : "INVALID_FORMAT (expected 32 hexadecimal characters)",
+  CLOUDFLARE_API_TOKEN: cfKey ? "PRESENT" : "MISSING",
+  ZAI_API_KEY: zaiKey ? "PRESENT" : "MISSING",
+};
+console.log("QA credential status: " + JSON.stringify(credentialStatus));
 if(!cfAccount||!/^[a-f0-9]{32}$/i.test(cfAccount)||!cfKey||!zaiKey) {
-  console.error("LIVE QA BLOCKED: configure CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and ZAI_API_KEY securely in the local environment. No provider calls were made.");
+  console.error("LIVE QA BLOCKED: check the listed missing/invalid credentials in the Vercel Preview environment for this branch. No provider calls were made.");
   process.exit(2);
 }
 const providers=[
