@@ -31,6 +31,9 @@ export type FileContent = {
   };
 };
 
+// Match the concise prompt used in the successful direct Granite basic-tutor benchmark.
+export const GRANITE_BASIC_TUTOR_PROMPT = "You are StudentGPT. Explain in simple, accurate language.";
+
 export type MessageContent = string | TextContent | ImageContent | FileContent;
 
 export type Message = {
@@ -821,7 +824,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   );
 
   // Include the complete request, model, validation contract and current owner.
-  const efficientTutor = Boolean(ENV.cloudflareGraniteEnabled && params.preferEfficient && !model && !isStructuredJson && !tools?.length && !params.acceptJson && estimateRequestTokens(payload.messages, 0) <= 600);
+  const userMessages = messages.filter(m => m.role === "user");
+  const basicTutorShape = userMessages.length === 1 && typeof userMessages[0].content === "string" &&
+    messages.every(m => (m.role === "system" || m.role === "user") && typeof m.content === "string" && !m.tool_call_id && !m.name) &&
+    messages.filter(m => m.role === "system").length <= 1;
+  const efficientTutor = Boolean(ENV.cloudflareGraniteEnabled && params.preferEfficient && basicTutorShape && !model && !isStructuredJson && !tools?.length && !params.acceptJson && estimateRequestTokens(payload.messages, 0) <= 600);
   const cacheKey = params.acceptJson && !params.validationKey ? "" : getCacheKey(payload, model, params.validationKey, efficientTutor);
   const cachedHit = getCachedLLMResult(cacheKey);
   if (cachedHit) {
@@ -868,6 +875,8 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     }
     if (candidate.model === CLOUDFLARE_GRANITE_MODEL) {
       // Only concise definitions/simplifications arrive here. A truncated answer falls back to Gemma.
+      // Only this candidate receives the benchmarked prompt; the full original prompt is retained by every fallback.
+      requestPayload.messages = withInjectionGuard<Message>([{ role: "system", content: GRANITE_BASIC_TUTOR_PROMPT }, ...userMessages]).map(normalizeMessage);
       requestPayload.max_tokens = Math.min(typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 400, 400);
       requestPayload.temperature = 0;
       delete requestPayload.response_format;

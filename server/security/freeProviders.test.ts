@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SqlExecutor } from "./rateLimitStores";
+import { UNTRUSTED_CONTENT_RULE } from "./promptSafety";
 import { CLOUDFLARE_GEMMA_MODEL as GEMMA, CLOUDFLARE_GRANITE_MODEL as GRANITE } from "./providerQuota";
 
 const base = { messages: [{ role: "user" as const, content: "What is DNS?" }], maxTokens: 1200 };
@@ -27,12 +28,20 @@ beforeEach(() => {
 afterEach(()=>{vi.restoreAllMocks();vi.unstubAllEnvs();});
 
 describe("free provider routing",()=>{
+  it("builds independently of live provider availability",()=>{
+    const config=JSON.parse(fs.readFileSync(new URL("../../vercel.json",import.meta.url),"utf8"));
+    expect(config.buildCommand).toBe("npm run build");
+  });
   it("uses Granite only for an opt-in short non-structured request",async()=>{
     const calls:string[]=[];
     vi.spyOn(globalThis,"fetch").mockImplementation(async(url,init)=>{
       expect(String(url)).toBe(endpoint);
       const payload=JSON.parse(String(init?.body));calls.push(payload.model);
-      if(payload.model===GRANITE) { expect(payload.max_tokens).toBe(400); expect(payload.temperature).toBe(0); }
+      if(payload.model===GRANITE) {
+        expect(payload.max_tokens).toBe(400); expect(payload.temperature).toBe(0);
+        expect(payload.messages[0].content).toContain("You are StudentGPT. Explain in simple, accurate language.");
+        expect(payload.messages[0].content).toContain(UNTRUSTED_CONTENT_RULE);
+      }
       return response(payload.model);
     });
     const {invokeLLM}=await import("../_core/llm");
@@ -50,6 +59,45 @@ describe("free provider routing",()=>{
     await invokeLLM({...base,preferEfficient:true,responseFormat:{type:"json_object"},acceptJson:v=>(v as any)?.ok===true});
     await invokeLLM({...base,preferEfficient:true,messages:[{role:"user",content:"Long PDF evidence ".repeat(400)}]});
     expect(calls).toEqual([GEMMA,GEMMA]);
+  });
+  it("retains the full original instruction on fallback and rejects multi-turn or multi-system Granite requests",async()=>{
+    const seen: any[]=[];
+    vi.spyOn(globalThis,"fetch").mockImplementation(async(_url,init)=>{
+      const payload=JSON.parse(String(init?.body));seen.push(payload);
+      return payload.model===GRANITE?response(GRANITE,"unfinished","length"):response(GEMMA);
+    });
+    const {invokeLLM}=await import("../_core/llm");
+    const original={role:"system" as const,content:"Original academically careful tutor instruction."};
+    await invokeLLM({...base,messages:[original,...base.messages],preferEfficient:true});
+    await invokeLLM({...base,messages:[original,...base.messages,{role:"assistant",content:"Prior response"},{role:"user",content:"Explain more"}],preferEfficient:true});
+    await invokeLLM({...base,messages:[original,{role:"system",content:"Document context"},...base.messages],preferEfficient:true});
+    expect(seen.map(x=>x.model)).toEqual([GRANITE,GEMMA,GEMMA,GEMMA]);
+    expect(seen[0].messages[0].content).not.toContain(original.content);
+    expect(seen[1].messages[0].content).toContain(original.content);
+    expect(seen[3].messages.some((m:any)=>m.content==="Document context")).toBe(true);
+  });
+  it("replays the three previously recorded real Granite answers against the lecture facts (not live AI)",async()=>{
+    const fixtures = [
+      {"question": "What is DNS?", "answer": "DNS stands for Domain Name System. It is like a phonebook for the internet. When you type a website address, like www.example.com, into your web browser, the DNS system helps translate that human-readable name into a computer-friendly IP address, which is a series of numbers (like 192.0.2.1). This allows your computer to connect to the correct server hosting the website you want to visit. So, DNS acts as a bridge between the user-friendly domain names we use and the complex numerical IP addresses that computers use to identify each other on the internet."},
+      {"question": "What is a router?", "answer": "A router is a device that connects multiple networks together and directs data traffic between them. It acts as a traffic controller, ensuring that data packets are sent to the correct destination within a network.\n\nHere are some key points about routers:\n\n1. Connection: Routers connect different networks, such as a local area network (LAN) to the internet or between different LANs.\n\n2. Data forwarding: When a data packet arrives at a router, it examines the destination address in the packet and determines the best path to forward the packet to its intended recipient.\n\n3. IP addressing: Routers use Internet Protocol (IP) addresses to identify and route data packets. Each device connected to a network has a unique IP address, which helps routers identify where to send the data.\n\n4. Subnetting: Routers can divide a larger network into smaller subnetworks called subnets. This helps improve network performance and security by segmenting the network.\n\n5. Security: Routers can be configured with security features like firewalls, access control lists (ACLs), and virtual private network (VPN) support to protect the network from unauthorized access and malicious traffic.\n\n6. Types: There are different types of routers, including home routers (used in residential settings), enterprise routers (used in large organizations), and wireless routers (which provide wireless connectivity).\n\nIn simple terms, a router is like a traffic controller for data, ensuring that information is sent to the right place within a network. It helps connect different networks, directs data packets, and provides security features to keep the network safe."},
+      {"question": "What is throughput?", "answer": "Throughput is a term used to describe the amount of data or work that can be processed or transmitted in a given amount of time. It is a measure of the efficiency and capacity of a system, network, or process.\n\nIn simpler terms, throughput is like the speed at which something can be done or moved. It tells us how many units (like bits of data, tasks, or items) can be handled or completed within a specific period, such as seconds, minutes, or hours.\n\nFor example, in a computer network, throughput refers to the amount of data that can be successfully transmitted over the network in a certain time frame, usually measured in bits per second (bps). A higher throughput means that more data can be sent and received quickly, resulting in faster communication and better performance.\n\nSimilarly, in manufacturing or production, throughput refers to the rate at which products are produced or processed. It indicates how many items can be made or completed within a given time period, such as units per hour or items per day. A higher throughput means that more products can be manufactured or processed in a shorter amount of time, leading to increased efficiency and productivity.\n\nIn general, throughput is an important metric because it helps us understand the capacity and performance of a system or process. By measuring and optimizing throughput, we can identify bottlenecks, improve efficiency, and ensure that resources are utilized effectively to meet the desired goals or requirements."},
+    ];
+    const {invokeLLM}=await import("../_core/llm");
+    const {eligibleForEfficientTutor}=await import("../chatService");
+    vi.spyOn(globalThis,"fetch").mockImplementation(async(_url,init)=>{
+      const payload=JSON.parse(String(init?.body));
+      expect(payload.model).toBe(GRANITE);
+      const fixture=fixtures.find(f=>f.question===payload.messages.at(-1).content);
+      expect(fixture).toBeDefined();
+      return response(GRANITE,fixture!.answer);
+    });
+    for (const [i,fixture] of fixtures.entries()) {
+      expect(eligibleForEfficientTutor("explain",fixture.question,0,false)).toBe(true);
+      const result=await invokeLLM({...base,messages:[{role:"user",content:fixture.question}],preferEfficient:true});
+      const answer=result.choices[0].message.content as string;
+      expect(answer).toBe(fixture.answer);
+      expect([/Domain Name System/i.test(answer)&&/translat.*IP address/i.test(answer), /connects multiple networks/i.test(answer)&&/forward.*packet/i.test(answer)&&/IP\)? addresses/i.test(answer), /successfully transmitted/i.test(answer)&&/bits per second/i.test(answer)][i], fixture.question).toBe(true);
+    }
   });
   it("enables basic Granite by default but honors its emergency disable switch",async()=>{
     vi.stubEnv("CLOUDFLARE_GRANITE_ENABLED",undefined);

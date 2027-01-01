@@ -1,5 +1,5 @@
-// Read-only benchmark; only intentional CLI runs or the dedicated Vercel preview build call live providers.
-// The release preview tests ONLY Granite's approved basic-tutor scope; full two-provider QA remains manual.
+// Read-only benchmark; only intentional CLI runs call live providers. Never part of a deployment build.
+// The optional preview-environment run tests ONLY Granite's approved basic-tutor scope; full two-provider QA remains manual.
 // Usage: pnpm exec tsx scripts/qa-free-providers.ts path/to/StudentGPT-QA-Lecture-Networking.pdf [--offline]
 // Secrets are read from environment/.env.local, never displayed or included in output.
 import fs from "node:fs/promises";
@@ -8,10 +8,11 @@ import dotenv from "dotenv";
 import { pdfEvidence, pdfEvidenceContext, verifiedPdfCitations } from "../server/pdfTutor";
 import { wrapUntrusted, withInjectionGuard } from "../server/security/promptSafety";
 import { CLOUDFLARE_GRANITE_MODEL, cloudflareMicroNeurons } from "../server/security/providerQuota";
-import { studentSystemPrompt, eligibleForEfficientTutor } from "../server/chatService";
+import { eligibleForEfficientTutor } from "../server/chatService";
+import { GRANITE_BASIC_TUTOR_PROMPT } from "../server/_core/llm";
 
-// Vercel preview builds on one named QA branch run the synthetic fixture, never private user documents.
-// All other builds (including production) exit before credential access or provider calls.
+// Explicit preview-environment QA on one named branch uses the synthetic fixture, never private user documents.
+// The optional preview flag exits on any other environment before credential access or provider calls.
 const preview=process.argv.includes("--vercel-preview");
 if(preview && (process.env.VERCEL_ENV!=="preview" || process.env.VERCEL_GIT_COMMIT_REF!=="feature/free-ai-granite-zai")) {
   console.log("Skipping live provider QA outside the dedicated preview branch.");
@@ -69,13 +70,13 @@ function pdfQuestion(name:string,question:string,page:number|null,expected:strin
 }
 const allCases:TestCase[]=[
   {name:"short-tutor-definition",json:false,maxTokens:400,
-   messages:[{role:"system",content:studentSystemPrompt("explain")},{role:"user",content:"What is DNS?"}],
+   messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is DNS?"}],
    check:v=>typeof v==="string"&&/domain/i.test(v)&&/\b(ip|address|record)/i.test(v)&&/resolv|translat|map|convert/i.test(v)&&!v.includes("DHCP assigns domain names")},
   {name:"short-tutor-router",json:false,maxTokens:400,
-   messages:[{role:"system",content:studentSystemPrompt("explain")},{role:"user",content:"What is a router?"}],
+   messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is a router?"}],
    check:v=>typeof v==="string"&&/network/i.test(v)&&/packet|data/i.test(v)&&/ip|address|forward|route/i.test(v)},
   {name:"short-tutor-throughput",json:false,maxTokens:400,
-   messages:[{role:"system",content:studentSystemPrompt("simplify")},{role:"user",content:"What is throughput?"}],
+   messages:[{role:"system",content:GRANITE_BASIC_TUTOR_PROMPT},{role:"user",content:"What is throughput?"}],
    check:v=>typeof v==="string"&&/rate|amount|speed/i.test(v)&&/actual|success|transfer|deliver|useful/i.test(v)},
   pdfQuestion("page-1-device-roles","On page 1, what addresses does a switch use and what addresses does a router use?",1,["MAC addresses","IP addresses"]),
   pdfQuestion("page-2-subnet-accuracy","On page 2, what are the usable address count, broadcast address, and subnet mask in the worked /26 example?",2,["62 usable","192.168.50.127","255.255.255.192"]),
