@@ -27,7 +27,7 @@ function removeEmojis(str: string): string {
   }
 }
 
-function studentSystemPrompt(mode: GeneralMode) {
+export function studentSystemPrompt(mode: GeneralMode) {
   const directions: Record<GeneralMode, string> = {
     explain: "Explain clearly with short sections, definitions, and one helpful example.",
     teach: "Teach with a scaffolded explanation, checking assumptions before moving to harder detail.",

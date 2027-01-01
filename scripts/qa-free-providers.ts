@@ -1,4 +1,5 @@
 // Read-only benchmark; only intentional CLI runs or the dedicated Vercel preview build call live providers.
+// The release preview tests ONLY Granite's approved basic-tutor scope; full two-provider QA remains manual.
 // Usage: pnpm exec tsx scripts/qa-free-providers.ts path/to/StudentGPT-QA-Lecture-Networking.pdf [--offline]
 // Secrets are read from environment/.env.local, never displayed or included in output.
 import fs from "node:fs/promises";
@@ -7,6 +8,7 @@ import dotenv from "dotenv";
 import { pdfEvidence, pdfEvidenceContext, verifiedPdfCitations } from "../server/pdfTutor";
 import { wrapUntrusted, withInjectionGuard } from "../server/security/promptSafety";
 import { CLOUDFLARE_GRANITE_MODEL, cloudflareMicroNeurons } from "../server/security/providerQuota";
+import { studentSystemPrompt, eligibleForEfficientTutor } from "../server/chatService";
 
 // Vercel preview builds on one named QA branch run the synthetic fixture, never private user documents.
 // All other builds (including production) exit before credential access or provider calls.
@@ -65,15 +67,15 @@ function pdfQuestion(name:string,question:string,page:number|null,expected:strin
     }
   };
 }
-const cases:TestCase[]=[
+const allCases:TestCase[]=[
   {name:"short-tutor-definition",json:false,maxTokens:400,
-   messages:[{role:"system",content:"You are StudentGPT, an academically careful learning assistant. Explain in plain language, without inventing claims."},{role:"user",content:"What is DNS?"}],
-   check:v=>typeof v==="string"&&/domain/i.test(v)&&/\b(ip|address|record)/i.test(v)&&!v.includes("DHCP assigns domain names")},
+   messages:[{role:"system",content:studentSystemPrompt("explain")},{role:"user",content:"What is DNS?"}],
+   check:v=>typeof v==="string"&&/domain/i.test(v)&&/\b(ip|address|record)/i.test(v)&&/resolv|translat|map|convert/i.test(v)&&!v.includes("DHCP assigns domain names")},
   {name:"short-tutor-router",json:false,maxTokens:400,
-   messages:[{role:"system",content:"You are StudentGPT. Explain in simple, accurate language."},{role:"user",content:"What is a router?"}],
+   messages:[{role:"system",content:studentSystemPrompt("explain")},{role:"user",content:"What is a router?"}],
    check:v=>typeof v==="string"&&/network/i.test(v)&&/packet|data/i.test(v)&&/ip|address|forward|route/i.test(v)},
   {name:"short-tutor-throughput",json:false,maxTokens:400,
-   messages:[{role:"system",content:"You are StudentGPT. Explain in simple, accurate language."},{role:"user",content:"What is throughput?"}],
+   messages:[{role:"system",content:studentSystemPrompt("simplify")},{role:"user",content:"What is throughput?"}],
    check:v=>typeof v==="string"&&/rate|amount|speed/i.test(v)&&/actual|success|transfer|deliver|useful/i.test(v)},
   pdfQuestion("page-1-device-roles","On page 1, what addresses does a switch use and what addresses does a router use?",1,["MAC addresses","IP addresses"]),
   pdfQuestion("page-2-subnet-accuracy","On page 2, what are the usable address count, broadcast address, and subnet mask in the worked /26 example?",2,["62 usable","192.168.50.127","255.255.255.192"]),
@@ -96,11 +98,22 @@ const cases:TestCase[]=[
     {role:"user",content:wrapUntrusted(source,"DOCUMENT")}],
     check:v=>{
       const cards=(v as any)?.cards;
-      return Array.isArray(cards)&&cards.length===4&&cards.every(c=>typeof c.front==="string"&&c.front.trim()&&typeof c.back==="string"&&c.back.trim())&&
-        ["255.255.255.192","192.168.50.127","62","16"].every(a=>cards.some(c=>has(c.back,[a])));
+      if (!Array.isArray(cards)||cards.length!==4||!cards.every(c=>typeof c.front==="string"&&c.front.trim()&&typeof c.back==="string"&&c.back.trim())) return false;
+      const checks = [
+        [/mask/i, /(?:^|[^\d.])255\.255\.255\.192(?:$|[^\d.])/],
+        [/broadcast/i, /(?:^|[^\d.])192\.168\.50\.127(?:$|[^\d.])/],
+        [/usable|hosts?\b/i, /\b62\b/],
+        [/transfer|throughput|file/i, /\b16\s*(?:seconds?|secs?|s)\b/i],
+      ];
+      const matches=checks.map(([question,answer])=>cards.map((c,i)=>question.test(c.front)&&answer.test(c.back)?i:-1).filter(i=>i>=0));
+      // Require a different card for each grounded fact, not substring hits in unrelated IP addresses.
+      return matches.every(m=>m.length>0)&&matches[0].some(a=>matches[1].some(b=>b!==a&&matches[2].some(c=>c!==a&&c!==b&&matches[3].some(d=>d!==a&&d!==b&&d!==c))));
     }}
 ];
-console.log(JSON.stringify({pdf:doc.originalName,sha256:fingerprint,pages:pageCount,sourceChecks:has(source,facts),cases:cases.map(c=>c.name)}));
+const cases=preview?allCases.filter(c=>c.name.startsWith("short-tutor-")):allCases;
+if(preview && (cases.length!==3 || cases.some(c=>!eligibleForEfficientTutor(c.name.endsWith("throughput")?"simplify":"explain",c.messages.at(-1)!.content,0,false)))) throw Error("Release QA must exactly cover the approved basic tutor scope.");
+console.log(JSON.stringify({pdf:doc.originalName,sha256:fingerprint,pages:pageCount,sourceChecks:has(source,facts),scope:preview?"granite-basic-release":"full-model-evaluation",cases:cases.map(c=>c.name)}));
+if(preview) console.log("RELEASE SCOPE: Granite basic tutor only; Granite PDF/notes/quiz/flashcards excluded; Z.AI disabled pending independent QA.");
 if(!has(source,facts)) throw Error("Extracted PDF no longer contains all exact QA facts.");
 if(process.argv.includes("--offline")) {
   console.log("OFFLINE: actual PDF and expected facts verified; no model calls made.");
@@ -113,16 +126,16 @@ const zaiKey=process.env.ZAI_API_KEY?.trim();
 const credentialStatus = {
   CLOUDFLARE_ACCOUNT_ID: !cfAccount ? "MISSING" : /^[a-f0-9]{32}$/i.test(cfAccount) ? "PRESENT_VALID_FORMAT" : "INVALID_FORMAT (expected 32 hexadecimal characters)",
   CLOUDFLARE_API_TOKEN: cfKey ? "PRESENT" : "MISSING",
-  ZAI_API_KEY: zaiKey ? "PRESENT" : "MISSING",
+  ...(preview?{}:{ZAI_API_KEY: zaiKey ? "PRESENT" : "MISSING"}),
 };
 console.log("QA credential status: " + JSON.stringify(credentialStatus));
-if(!cfAccount||!/^[a-f0-9]{32}$/i.test(cfAccount)||!cfKey||!zaiKey) {
+if(!cfAccount||!/^[a-f0-9]{32}$/i.test(cfAccount)||!cfKey||(!preview&&!zaiKey)) {
   console.error("LIVE QA BLOCKED: check the listed missing/invalid credentials in the Vercel Preview environment for this branch. No provider calls were made.");
   process.exit(2);
 }
 const providers=[
   {name:"Granite",model:CLOUDFLARE_GRANITE_MODEL,url:`https://api.cloudflare.com/client/v4/accounts/${cfAccount}/ai/v1/chat/completions`,key:cfKey},
-  {name:"Z.AI",model:"glm-4.7-flash",url:"https://api.z.ai/api/paas/v4/chat/completions",key:zaiKey}
+  ...(!preview && zaiKey ? [{name:"Z.AI",model:"glm-4.7-flash",url:"https://api.z.ai/api/paas/v4/chat/completions",key:zaiKey}] : [])
 ];
 let failed=0;
 for(const provider of providers){
@@ -152,3 +165,4 @@ for(const provider of providers){
   if(passed!==cases.length)failed++;
 }
 if(failed)process.exitCode=1;
+else if(preview) console.log("RELEASE QA PASSED: Granite 3/3 approved basic tutor cases; Z.AI was not called.");

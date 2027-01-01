@@ -417,7 +417,7 @@ function resolveCustomModelUrl(): string {
 function getProviderCandidates(requestedModel?: string, isStructuredJson = false, preferEfficient = false): ProviderCandidate[] {
   const candidates: ProviderCandidate[] = [];
 
-  // Layer 1: Workers AI Free. Granite is opt-in for simple tutor prompts only.
+  // Layer 1: Workers AI Free. Granite is restricted to the approved simple tutor route.
   // Both models share the same account-level neuron budget and cooldown.
   if (ENV.cloudflareAiEnabled && /^[a-f0-9]{32}$/i.test(ENV.cloudflareAccountId) && ENV.cloudflareApiToken) {
     if (ENV.cloudflareGraniteEnabled && preferEfficient && !isStructuredJson && !requestedModel) {
@@ -637,11 +637,11 @@ export function getLLMUsageStats() {
   return Array.from(llmUsageTally.entries()).map(([name, v]) => ({ name, ...v, totalTokens: v.promptTokens + v.completionTokens }));
 }
 
-function getCacheKey(payload: unknown, model?: string, validationKey?: string): string {
+function getCacheKey(payload: unknown, model?: string, validationKey?: string, efficientTutor = false): string {
   const userId = currentUserId();
   if (!userId) return ""; // no unauthenticated/global response cache
   try {
-    return createHash("sha256").update(JSON.stringify({ userId, payload, model, validationKey })).digest("hex");
+    return createHash("sha256").update(JSON.stringify({ userId, payload, model, validationKey, efficientTutor })).digest("hex");
   } catch { return ""; }
 }
 
@@ -821,13 +821,14 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   );
 
   // Include the complete request, model, validation contract and current owner.
-  const cacheKey = params.acceptJson && !params.validationKey ? "" : getCacheKey(payload, model, params.validationKey);
+  const efficientTutor = Boolean(ENV.cloudflareGraniteEnabled && params.preferEfficient && !model && !isStructuredJson && !tools?.length && !params.acceptJson && estimateRequestTokens(payload.messages, 0) <= 600);
+  const cacheKey = params.acceptJson && !params.validationKey ? "" : getCacheKey(payload, model, params.validationKey, efficientTutor);
   const cachedHit = getCachedLLMResult(cacheKey);
   if (cachedHit) {
     return cachedHit;
   }
 
-  const allCandidates = getProviderCandidates(model, isStructuredJson, Boolean(params.preferEfficient && !tools?.length && !params.acceptJson && estimateRequestTokens(payload.messages, 0) <= 600));
+  const allCandidates = getProviderCandidates(model, isStructuredJson, efficientTutor);
   // Providers that recently answered 429 (shared cooldown stored in the database, so all serverless instances agree)
   // are tried LAST instead of first: normally they are skipped because an earlier provider answers, but they are never
   // dropped, so a request is not left without an attempt when everything else fails.
@@ -868,6 +869,7 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     if (candidate.model === CLOUDFLARE_GRANITE_MODEL) {
       // Only concise definitions/simplifications arrive here. A truncated answer falls back to Gemma.
       requestPayload.max_tokens = Math.min(typeof requestPayload.max_tokens === "number" ? requestPayload.max_tokens : 400, 400);
+      requestPayload.temperature = 0;
       delete requestPayload.response_format;
     }
     if (candidate.name.startsWith("ZAI")) {

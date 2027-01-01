@@ -20,7 +20,7 @@ beforeEach(() => {
   Object.entries({
     CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:"cf-test",CLOUDFLARE_AI_ENABLED:"true",CLOUDFLARE_GRANITE_ENABLED:"true",
     CUSTOM_MODEL_API_URL:"",HF_SPACE_API_SECRET:"",GROQ_API_KEYS:"",GROQ_API_KEY:"",GEMINI_API_KEYS:"",GEMINI_API_KEY:"",
-    OPENROUTER_API_KEY:"",BUILT_IN_FORGE_API_KEY:"",ZAI_API_KEY:secret,ZAI_AI_ENABLED:"true",AI_PROVIDER_TRACKING:"false",
+    OPENROUTER_API_KEY:"",BUILT_IN_FORGE_API_KEY:"",ZAI_API_KEY:secret,ZAI_AI_ENABLED:"true",ZAI_QA_APPROVED:"true",AI_PROVIDER_TRACKING:"false",
     AI_PROVIDER_LIMITS:"",CLOUDFLARE_DAILY_NEURON_BUDGET:"9000"
   }).forEach(([k,v])=>vi.stubEnv(k,v));
 });
@@ -32,7 +32,7 @@ describe("free provider routing",()=>{
     vi.spyOn(globalThis,"fetch").mockImplementation(async(url,init)=>{
       expect(String(url)).toBe(endpoint);
       const payload=JSON.parse(String(init?.body));calls.push(payload.model);
-      if(payload.model===GRANITE) expect(payload.max_tokens).toBe(400);
+      if(payload.model===GRANITE) { expect(payload.max_tokens).toBe(400); expect(payload.temperature).toBe(0); }
       return response(payload.model);
     });
     const {invokeLLM}=await import("../_core/llm");
@@ -50,6 +50,28 @@ describe("free provider routing",()=>{
     await invokeLLM({...base,preferEfficient:true,responseFormat:{type:"json_object"},acceptJson:v=>(v as any)?.ok===true});
     await invokeLLM({...base,preferEfficient:true,messages:[{role:"user",content:"Long PDF evidence ".repeat(400)}]});
     expect(calls).toEqual([GEMMA,GEMMA]);
+  });
+  it("enables basic Granite by default but honors its emergency disable switch",async()=>{
+    vi.stubEnv("CLOUDFLARE_GRANITE_ENABLED",undefined);
+    vi.spyOn(globalThis,"fetch").mockImplementation(async(_url,init)=>response(JSON.parse(String(init?.body)).model));
+    const {invokeLLM}=await import("../_core/llm");
+    expect((await invokeLLM({...base,preferEfficient:true})).model).toBe(GRANITE);
+    vi.resetModules();
+    vi.stubEnv("CLOUDFLARE_GRANITE_ENABLED","false");
+    const disabled=await import("../_core/llm");
+    expect((await disabled.invokeLLM({...base,preferEfficient:true})).model).toBe(GEMMA);
+  });
+  it("keeps unapproved Z.AI off even with a configured key and legacy enabled flag",async()=>{
+    vi.stubEnv("ZAI_QA_APPROVED",undefined);
+    vi.stubEnv("CLOUDFLARE_AI_ENABLED","false");
+    vi.stubEnv("GROQ_API_KEYS","gsk-test");
+    const calls:string[]=[];
+    vi.spyOn(globalThis,"fetch").mockImplementation(async(url,init)=>{
+      calls.push(String(url));return response(JSON.parse(String(init?.body)).model);
+    });
+    const {invokeLLM}=await import("../_core/llm");
+    expect((await invokeLLM(base)).model).toBe("openai/gpt-oss-20b");
+    expect(calls).not.toContain(zaiEndpoint);
   });
   it("falls back from a truncated Granite answer and shares a rate-limit cooldown",async()=>{
     const calls:string[]=[];
